@@ -10,11 +10,11 @@
 
 ## 阶段一：工程骨架与基础类型定义
 
-- [ ] **T01: 初始化 Cargo Workspace 与目录骨架**
+- [x] **T01: 初始化 Cargo Workspace 与目录骨架**
   - **目标**：创建根 `Cargo.toml`（配置 `crates/core-pipeline` 与 `crates/app-nsh`）、`docs/PRD.md`、`docs/TECH_SPEC.md` 及基础 `.gitignore`。
   - **验收标准**：`cargo metadata --format-version 1` 正常输出两个 member crate，无依赖冲突。
 
-- [ ] **T02: 定义核心错误类型与 Semantic IR 数据模型 (`core-pipeline/src/error.rs`, `model.rs`)**
+- [x] **T02: 定义核心错误类型与 Semantic IR 数据模型 (`core-pipeline/src/error.rs`, `model.rs`)**
   - **目标**：使用 `thiserror` 定义 `PipelineError`（覆盖 Pdfium 加载失败、加密 PDF、OCR 模型缺失、IO 异常）；定义 `ConversionConfig`、`PageRoute`、`BookDocument`、`Chapter`、`ContentBlock` 结构体。
   - **验收标准**：`cargo test -p core-pipeline` 编译通过，所有公共结构体实现 `Debug, Clone, Serialize, Deserialize`。
 

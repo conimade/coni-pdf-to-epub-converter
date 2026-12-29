@@ -1,0 +1,17 @@
+[package]
+name = "app-nsh"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "coni-pdf-to-epub"
+path = "src/main.rs"
+
+[dependencies]
+core-pipeline = { path = "../core-pipeline" }
+crossbeam-channel.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+walkdir.workspace = true
