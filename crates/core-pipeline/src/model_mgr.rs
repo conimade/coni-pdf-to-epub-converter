@@ -10,9 +10,16 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{PipelineError, Result};
 
-/// Default base URL for PP-OCR ONNX model files.
+/// Default base URL for PP-OCR ONNX model files (ModelScope raw-file API).
+///
+/// The `/models/.../resolve/` web path is not reliably downloadable by
+/// non-browser clients; this API endpoint redirects to the LFS CDN.
 pub const DEFAULT_MODEL_BASE_URL: &str =
-    "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/master/onnx/PP-OCRv4";
+    "https://www.modelscope.cn/api/v1/models/RapidAI/RapidOCR/repo?Revision=master&FilePath=onnx/PP-OCRv4";
+
+/// PaddleOCR's Chinese dictionary (6623 lines) used by PP-OCRv4 recognition.
+pub const DEFAULT_KEYS_URL: &str =
+    "https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/main/ppocr/utils/ppocr_keys_v1.txt";
 
 /// Description of a single model resource.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,32 +56,31 @@ pub fn default_model_specs() -> Vec<ModelSpec> {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_MODEL_BASE_URL.to_string());
-    let base = base.trim_end_matches('/').to_string();
+    let base = base.trim_end_matches('&').trim_end_matches('/').to_string();
+    let keys_url = std::env::var("CONI_OCR_KEYS_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_KEYS_URL.to_string());
     vec![
         ModelSpec::new(
             "det",
             "det.onnx",
-            format!("{base}/det/ch_PP-OCRv4_det_infer.onnx"),
-            None,
+            format!("{base}&FilePath=onnx/PP-OCRv4/det/ch_PP-OCRv4_det_mobile.onnx"),
+            Some("d2a7720d45a54257208b1e13e36a8479894cb74155a5efe29462512d42f49da9".into()),
         ),
         ModelSpec::new(
             "cls",
             "cls.onnx",
-            format!("{base}/cls/ch_ppocr_mobile_v2.0_cls_train.onnx"),
-            None,
+            format!("{base}&FilePath=onnx/PP-OCRv4/cls/ch_ppocr_mobile_v2.0_cls_mobile.onnx"),
+            Some("e47acedf663230f8863ff1ab0e64dd2d82b838fceb5957146dab185a89d6215c".into()),
         ),
         ModelSpec::new(
             "rec",
             "rec.onnx",
-            format!("{base}/rec/ch_PP-OCRv4_rec_infer.onnx"),
-            None,
+            format!("{base}&FilePath=onnx/PP-OCRv4/rec/ch_PP-OCRv4_rec_mobile.onnx"),
+            Some("48fc40f24f6d2a207a2b1091d3437eb3cc3eb6b676dc3ef9c37384005483683b".into()),
         ),
-        ModelSpec::new(
-            "keys",
-            "keys.txt",
-            format!("{base}/keys.txt"),
-            None,
-        ),
+        ModelSpec::new("keys", "keys.txt", keys_url, None),
     ]
 }
 

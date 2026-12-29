@@ -25,5 +25,5 @@ rayon = "1"
 walkdir = "2"
 ureq = "2"
 pdfium-render = { version = "0.9", default-features = false, features = ["pdfium_latest", "image_latest", "thread_safe"] }
-ort = { version = "2.0.0-rc.10", default-features = false, features = ["ndarray", "std"] }
+ort = { version = "=2.0.0-rc.10", default-features = false, features = ["ndarray", "std", "download-binaries", "directml"] }
 ndarray = "0.16"

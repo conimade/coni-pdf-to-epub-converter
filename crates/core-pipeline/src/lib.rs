@@ -4,8 +4,10 @@
 //! driven from CLI tools or benchmarks.
 
 pub mod classifier;
+pub mod epub_writer;
 pub mod error;
 pub mod model;
 pub mod model_mgr;
+pub mod ocr_engine;
 pub mod pdf_loader;
 pub mod text_extract;

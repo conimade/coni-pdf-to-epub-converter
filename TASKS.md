@@ -50,7 +50,7 @@
   - **目标**：管理 PP-OCR 检测模型（`det.onnx`）、方向分类模型（`cls.onnx`）、识别模型（`rec.onnx`）及字典文件（`keys.txt`）在 `%LOCALAPPDATA%` 的存储状态检查、SHA-256 校验与异步下载进度回调。
   - **验收标准**：单元测试验证缺失模型检测、损坏文件哈希校验失败拦截逻辑。
 
-- [ ] **T08: 实现离线 PaddleOCR 推理与双栏阅读序重组 (`core-pipeline/src/ocr_engine.rs`)**
+- [x] **T08: 实现离线 PaddleOCR 推理与双栏阅读序重组 (`core-pipeline/src/ocr_engine.rs`)**
   - **目标**：基于 `ort`（启用 DirectML 优先 + CPU 回退）封装 DBNet 检测、方向旋转纠偏与文字识别；实现双栏检测与从上到下、从左到右的阅读顺序重排，支持“纯流式”与“原图对照”双输出模式。
   - **验收标准**：使用生成的测试文字图片验证端到端 OCR 识别返回非空正确文本及边界框排序。
 
@@ -58,7 +58,7 @@
 
 ## 阶段四：EPUB 3.0 规范打包与混合管线串联
 
-- [ ] **T09: 实现 EPUB 3.0 规范构建器与原子落盘 (`core-pipeline/src/epub_writer.rs`)**
+- [x] **T09: 实现 EPUB 3.0 规范构建器与原子落盘 (`core-pipeline/src/epub_writer.rs`)**
   - **目标**：将 `BookDocument` 序列化为标准 EPUB 3.0 ZIP 包（严格保证 `mimetype` 首文件无压缩存储，生成 `META-INF/container.xml`、`content.opf`、`toc.ncx`、`nav.xhtml`、样式表与章节 XHTML）；写入目标路径时先写 `.tmp` 再原子重命名，重名自动追加序号。
   - **验收标准**：单元测试生成 EPUB 文件并校验 ZIP 条目结构、XML 合法性及重名防覆盖逻辑。
 
