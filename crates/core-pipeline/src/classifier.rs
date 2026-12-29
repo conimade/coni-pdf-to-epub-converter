@@ -4,9 +4,11 @@
 //! 1. Garbled Unicode ratio > 15% (and > 10 chars) → [`ScanReason::BrokenUnicode`]
 //! 2. Valid chars < 20 and image coverage > 50% → [`ScanReason::LowTextHighImage`]
 //! 3. Valid chars == 0 and path objects > 500 → [`ScanReason::VectorOutlinedPath`]
-//! 4. Zero valid chars but visible rendered content → [`PageRoute::ImagePage`]
-//! 5. Zero valid chars and blank rendering → [`PageRoute::Blank`]
-//! 6. Otherwise → [`PageRoute::VectorText`]
+//! 4. Page 0 with zero valid chars and visible content → [`PageRoute::ImagePage`]
+//!    (book cover / title image; never run OCR on it)
+//! 5. Zero valid chars but visible rendered content → [`PageRoute::ImagePage`]
+//! 6. Zero valid chars and blank rendering → [`PageRoute::Blank`]
+//! 7. Otherwise → [`PageRoute::VectorText`]
 
 use pdfium_render::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -121,6 +123,26 @@ impl PageClassifier {
     /// Classify a live PDF page.
     pub fn classify_page<'a>(page: &'a PdfPage<'a>) -> PageRoute {
         Self::classify_features(&Self::extract_features(page))
+    }
+
+    /// Classify a live PDF page using its 0-based page index. The first page is
+    /// treated as a cover: when it has no extractable text and visible content
+    /// it is routed to [`PageRoute::ImagePage`] instead of OCR, even when a
+    /// full-page bitmap makes it look like a scanned page.
+    pub fn classify_page_at<'a>(page: &'a PdfPage<'a>, page_index: usize) -> PageRoute {
+        Self::classify_features_at(&Self::extract_features(page), page_index)
+    }
+
+    /// Like [`Self::classify_features`] but aware of the page index.
+    pub fn classify_features_at(f: &PageFeatures, page_index: usize) -> PageRoute {
+        if page_index == 0
+            && f.valid_chars == 0
+            && (f.image_ratio > HIGH_IMAGE_RATIO_THRESHOLD
+                || f.ink_ratio >= NON_BLANK_INK_THRESHOLD)
+        {
+            return PageRoute::ImagePage;
+        }
+        Self::classify_features(f)
     }
 
     /// Pure classification rule chain on pre-computed features (easy to unit test).
@@ -290,6 +312,38 @@ mod tests {
     fn with_ink(mut f: PageFeatures, ink: f32) -> PageFeatures {
         f.ink_ratio = ink;
         f
+    }
+
+    #[test]
+    fn first_page_full_page_image_cover_routes_to_image_page_not_ocr() {
+        // Cover: zero extractable text, single full-page bitmap, visible ink.
+        let cover = PageFeatures {
+            valid_chars: 0,
+            garbled_chars: 0,
+            image_ratio: 1.0,
+            path_count: 0,
+            image_count: 1,
+            ink_ratio: 0.31,
+        };
+        assert!(matches!(
+            PageClassifier::classify_features(&cover),
+            PageRoute::OcrScan { reason: ScanReason::LowTextHighImage }
+        ));
+        assert_eq!(
+            PageClassifier::classify_features_at(&cover, 0),
+            PageRoute::ImagePage
+        );
+        // Later zero-text full-page images still go through OCR (scans).
+        assert!(matches!(
+            PageClassifier::classify_features_at(&cover, 3),
+            PageRoute::OcrScan { .. }
+        ));
+        // A text-bearing first page keeps normal routing.
+        let text_first = feat(30, 0, 0.9, 1);
+        assert_eq!(
+            PageClassifier::classify_features_at(&text_first, 0),
+            PageRoute::VectorText
+        );
     }
 
     #[test]

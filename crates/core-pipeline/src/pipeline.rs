@@ -138,7 +138,7 @@ pub fn inspect_pdf(pdf_path: &Path, config: &ConversionConfig) -> Result<Documen
     let mut pages = Vec::with_capacity(page_count);
     for i in 0..page_count {
         let page = loader.page(&doc, i)?;
-        let auto_route = PageClassifier::classify_page(&page);
+        let auto_route = PageClassifier::classify_page_at(&page, i);
         let page_override = config
             .page_overrides
             .iter()
@@ -317,7 +317,7 @@ impl ConversionPipeline {
         for i in 0..total {
             self.check_cancel()?;
             let page = loader.page(&doc, i)?;
-            let auto_route = PageClassifier::classify_page(&page);
+            let auto_route = PageClassifier::classify_page_at(&page, i);
             let page_override = self
                 .config
                 .page_overrides

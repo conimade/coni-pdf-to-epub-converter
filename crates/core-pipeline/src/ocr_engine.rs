@@ -7,8 +7,10 @@
 //! 4. Dual-column layout detection and top-to-bottom / left-to-right reading
 //!    order reconstruction.
 //!
-//! DirectML GPU acceleration is attempted first (when `prefer_gpu` is true);
-//! session creation falls back to multi-threaded CPU automatically.
+//! DirectML GPU acceleration is opt-in via `CONI_OCR_ENABLE_DIRECTML=1`:
+//! on some integrated GPUs / drivers DirectML inference hangs indefinitely
+//! (not just fails at session creation), so the default is multi-threaded
+//! CPU inference which is reliable and still fast for PP-OCR.
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -158,6 +160,18 @@ fn ort_err(context: &str, err: ort::Error) -> PipelineError {
     PipelineError::OcrFailed(format!("{context}: {err}"))
 }
 
+/// DirectML inference can hang indefinitely on some drivers even though
+/// session creation succeeds, so GPU execution is disabled unless explicitly
+/// enabled by the user through this environment variable.
+fn directml_opt_in() -> bool {
+    std::env::var("CONI_OCR_ENABLE_DIRECTML")
+        .map(|v| {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+        })
+        .unwrap_or(false)
+}
+
 fn build_session(model_path: &Path, prefer_gpu: bool, threads: usize) -> Result<(Session, bool)> {
     let try_build = |gpu: bool| -> std::result::Result<Session, ort::Error> {
         let builder = Session::builder()?
@@ -195,6 +209,7 @@ impl OcrEngine {
 
     /// Load `det.onnx`, `cls.onnx`, `rec.onnx` and `keys.txt` from `dir`.
     pub fn from_model_dir(dir: &Path, prefer_gpu: bool) -> Result<Self> {
+        let prefer_gpu = prefer_gpu && directml_opt_in();
         let det_path = dir.join("det.onnx");
         let cls_path = dir.join("cls.onnx");
         let rec_path = dir.join("rec.onnx");
