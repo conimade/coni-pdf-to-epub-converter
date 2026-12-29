@@ -46,7 +46,7 @@
   - **目标**：统计前 20 页顶/底部重复文本并过滤页眉页脚；按基准字号 1.25 倍以上识别 `Heading` 拆分章节；提取页面内非全屏位图并按 Y 坐标插入 `ContentBlock::Image`。
   - **验收标准**：单元测试验证带页码页眉与多级标题的文档能正确输出干净的 `Vec<Chapter>`。
 
-- [ ] **T07: 实现 OCR 模型管理器 (`core-pipeline/src/model_mgr.rs`)**
+- [x] **T07: 实现 OCR 模型管理器 (`core-pipeline/src/model_mgr.rs`)**
   - **目标**：管理 PP-OCR 检测模型（`det.onnx`）、方向分类模型（`cls.onnx`）、识别模型（`rec.onnx`）及字典文件（`keys.txt`）在 `%LOCALAPPDATA%` 的存储状态检查、SHA-256 校验与异步下载进度回调。
   - **验收标准**：单元测试验证缺失模型检测、损坏文件哈希校验失败拦截逻辑。
 
