@@ -15,7 +15,7 @@ use crate::error::{PipelineError, Result};
 /// The `/models/.../resolve/` web path is not reliably downloadable by
 /// non-browser clients; this API endpoint redirects to the LFS CDN.
 pub const DEFAULT_MODEL_BASE_URL: &str =
-    "https://www.modelscope.cn/api/v1/models/RapidAI/RapidOCR/repo?Revision=master&FilePath=onnx/PP-OCRv4";
+    "https://www.modelscope.cn/api/v1/models/RapidAI/RapidOCR/repo?Revision=master";
 
 /// PaddleOCR's Chinese dictionary (6623 lines) used by PP-OCRv4 recognition.
 pub const DEFAULT_KEYS_URL: &str =
@@ -56,7 +56,7 @@ pub fn default_model_specs() -> Vec<ModelSpec> {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_MODEL_BASE_URL.to_string());
-    let base = base.trim_end_matches('&').trim_end_matches('/').to_string();
+    let base = base.trim_end_matches(['&', '=', '?']).to_string();
     let keys_url = std::env::var("CONI_OCR_KEYS_URL")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -554,6 +554,18 @@ mod tests {
         assert!(mgr.verify_all().is_ok());
         assert!(!dir.join("det.onnx.tmp").exists());
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn default_model_urls_have_single_file_path_and_expected_names() {
+        let specs = default_model_specs();
+        let det = specs.iter().find(|s| s.name == "det").unwrap();
+        assert_eq!(det.url.matches("FilePath=").count(), 1, "{}", det.url);
+        assert!(det.url.ends_with("&FilePath=onnx/PP-OCRv4/det/ch_PP-OCRv4_det_mobile.onnx"), "{}", det.url);
+        for spec in &specs {
+            assert_eq!(spec.url.matches("FilePath=").count(), if spec.name == "keys" { 0 } else { 1 }, "{}", spec.url);
+            assert!(!spec.url.contains("PP-OCRv4/PP-OCRv4"), "{}", spec.url);
+        }
     }
 
     #[test]
