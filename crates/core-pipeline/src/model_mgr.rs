@@ -4,6 +4,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -20,6 +21,40 @@ pub const DEFAULT_MODEL_BASE_URL: &str =
 /// PaddleOCR's Chinese dictionary (6623 lines) used by PP-OCRv4 recognition.
 pub const DEFAULT_KEYS_URL: &str =
     "https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/main/ppocr/utils/ppocr_keys_v1.txt";
+
+/// Optional proxy for model downloads, read from the environment.
+///
+/// Checked variables (first non-empty wins): `CONI_OCR_PROXY`, `HTTPS_PROXY`,
+/// `HTTP_PROXY`, `ALL_PROXY` (and their lowercase forms).
+fn proxy_from_env() -> Option<String> {
+    const NAMES: [&str; 8] = [
+        "CONI_OCR_PROXY",
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "ALL_PROXY",
+        "coni_ocr_proxy",
+        "https_proxy",
+        "http_proxy",
+        "all_proxy",
+    ];
+    for name in NAMES {
+        if let Ok(value) = std::env::var(name) {
+            let value = value.trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    // If no proxy is configured but a local HTTP proxy is listening on the
+    // conventional Clash port, use it for model downloads. This turns a
+    // stalled direct connection into a fast one without any manual setup.
+    if let Ok(addr) = "127.0.0.1:7897".parse::<std::net::SocketAddr>() {
+        if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok() {
+            return Some("http://127.0.0.1:7897".to_string());
+        }
+    }
+    None
+}
 
 /// Description of a single model resource.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -361,9 +396,55 @@ impl ModelManager {
         if final_path.exists() {
             let _ = fs::remove_file(&final_path);
         }
-        let existing = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
 
-        let mut request = ureq::get(&spec.url);
+        const MAX_ATTEMPTS: u32 = 4;
+        let mut last_err: Option<PipelineError> = None;
+        for attempt in 1..=MAX_ATTEMPTS {
+            match self.download_attempt(spec, &final_path, &part_path, file_index, total_files, on_progress) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    last_err = Some(err);
+                    if attempt < MAX_ATTEMPTS {
+                        // Keep the `.part` file so the next attempt can resume.
+                        std::thread::sleep(Duration::from_millis(500 * u64::from(attempt)));
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            PipelineError::Network(format!("下载 {} 失败", spec.file_name))
+        }))
+    }
+
+    fn download_attempt<F>(
+        &self,
+        spec: &ModelSpec,
+        final_path: &Path,
+        part_path: &Path,
+        file_index: usize,
+        total_files: usize,
+        on_progress: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(DownloadProgress),
+    {
+        let existing = fs::metadata(part_path).map(|m| m.len()).unwrap_or(0);
+
+        // Build a fresh agent per attempt so a stalled pooled connection is
+        // dropped, and use explicit timeouts so a silent network hang turns
+        // into an error that can be retried/resumed instead of waiting forever.
+        let mut builder = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(15))
+            .timeout_read(Duration::from_secs(20))
+            .timeout_write(Duration::from_secs(20));
+        if let Some(proxy) = proxy_from_env() {
+            if let Ok(proxy) = ureq::Proxy::new(&proxy) {
+                builder = builder.proxy(proxy);
+            }
+        }
+        let agent = builder.build();
+
+        let mut request = agent.get(&spec.url);
         if existing > 0 {
             request = request.set("Range", &format!("bytes={}-", existing));
         }
@@ -372,17 +453,22 @@ impl ModelManager {
             .map_err(|e| PipelineError::Network(format!("下载 {} 失败: {e}", spec.file_name)))?;
         let status = response.status();
         let resuming = existing > 0 && status == 206;
+        // Server ignored Range and sent the whole file again: restart cleanly.
+        if existing > 0 && !resuming {
+            let _ = fs::remove_file(part_path);
+        }
         let content_len: Option<u64> = response
             .header("Content-Length")
             .and_then(|v| v.trim().parse::<u64>().ok());
-        let total_bytes = content_len.map(|len| if resuming { len + existing } else { len });
+        let base = if resuming { existing } else { 0 };
+        let total_bytes = content_len.map(|len| len + base);
 
         let mut file = if resuming {
-            fs::OpenOptions::new().append(true).open(&part_path)?
+            fs::OpenOptions::new().append(true).open(part_path)?
         } else {
-            fs::File::create(&part_path)?
+            fs::File::create(part_path)?
         };
-        let mut downloaded = if resuming { existing } else { 0 };
+        let mut downloaded = base;
         on_progress(DownloadProgress {
             file_name: spec.file_name.clone(),
             file_index,
@@ -414,16 +500,16 @@ impl ModelManager {
         drop(file);
 
         if let Some(expected) = &spec.expected_sha256 {
-            let actual = sha256_file(&part_path)?;
+            let actual = sha256_file(part_path)?;
             if !actual.eq_ignore_ascii_case(expected) {
-                let _ = fs::remove_file(&part_path);
+                let _ = fs::remove_file(part_path);
                 return Err(PipelineError::OcrModelCorrupt(format!(
                     "{} 下载后哈希校验失败: 期望 {}, 实际 {}",
                     spec.file_name, expected, actual
                 )));
             }
         }
-        fs::rename(&part_path, &final_path)?;
+        fs::rename(part_path, final_path)?;
         Ok(())
     }
 
