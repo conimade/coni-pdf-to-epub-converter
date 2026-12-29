@@ -1,7 +1,7 @@
-//! Pure UI state model shared by the Win32 shell and its unit tests.
+//! Pure UI state model shared by the NSH shell and its unit tests.
 //!
-//! All data here is independent of GDI/Win32 so queue, routing and event
-//! handling logic can be tested without opening a window.
+//! All data here is independent of any windowing API so queue, routing and
+//! event handling logic can be tested without opening a window.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -201,29 +201,72 @@ pub fn is_pdf_path(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Decoded thumbnail bitmap (BGRA, top-down rows).
+/// Decoded thumbnail bitmap (straight RGBA, top-down rows), ready for
+/// `nsh_core::element::ImageSrc::rgba`.
 #[derive(Debug, Clone)]
 pub struct Thumb {
     pub width: u32,
     pub height: u32,
-    pub bgra: Vec<u8>,
+    pub rgba: Vec<u8>,
 }
 
-/// Decode a PNG thumbnail into BGRA bytes for `StretchDIBits`.
+/// Decode a PNG thumbnail into straight RGBA bytes.
 pub fn decode_png_to_thumb(png: &[u8]) -> Result<Thumb, String> {
     let img = image::load_from_memory(png)
         .map_err(|e| format!("缩略图解码失败: {e}"))?
         .to_rgba8();
     let (width, height) = img.dimensions();
-    let mut bgra = img.into_raw();
-    for px in bgra.chunks_exact_mut(4) {
-        px.swap(0, 2);
-    }
     Ok(Thumb {
         width,
         height,
-        bgra,
+        rgba: img.into_raw(),
     })
+}
+
+/// Convert a `file:` URL (as delivered by `FileDropEvent::uris`) into a local
+/// path. Percent-encoded bytes are decoded and the leading slash before a
+/// Windows drive letter is removed.
+pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
+    let rest = if let Some(r) = uri.strip_prefix("file://") {
+        // Strip an optional host: `file:///C:/...` or `file://localhost/C:/...`.
+        let r = r.strip_prefix("localhost").unwrap_or(r);
+        r
+    } else if let Some(r) = uri.strip_prefix("file:") {
+        r
+    } else {
+        return None;
+    };
+    let raw = rest.as_bytes();
+    let mut bytes = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%' && i + 2 < raw.len() {
+            let hi = (raw[i + 1] as char).to_digit(16);
+            let lo = (raw[i + 2] as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (hi, lo) {
+                bytes.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        bytes.push(raw[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8_lossy(&bytes).into_owned();
+    let decoded = if decoded.len() >= 3
+        && decoded.as_bytes()[0] == b'/'
+        && decoded.as_bytes()[1].is_ascii_alphabetic()
+        && decoded.as_bytes()[2] == b':'
+    {
+        decoded[1..].to_string()
+    } else {
+        decoded
+    };
+    if decoded.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(decoded))
+    }
 }
 
 /// Preview panel data for the currently selected PDF.
@@ -636,6 +679,15 @@ mod tests {
             "[OCR识别]"
         );
         assert!(route_detail(&PageRoute::Blank).contains("空白"));
+    }
+
+    #[test]
+    fn file_uri_conversion_handles_windows_drive_and_escapes() {
+        let p = file_uri_to_path("file:///C:/Users/a%20b/%E4%B8%AD%E6%96%87.pdf").unwrap();
+        assert_eq!(p, PathBuf::from("C:/Users/a b/中文.pdf"));
+        let p = file_uri_to_path("file://localhost/D:/docs/x.pdf").unwrap();
+        assert_eq!(p, PathBuf::from("D:/docs/x.pdf"));
+        assert!(file_uri_to_path("https://example.com/a.pdf").is_none());
     }
 
     #[test]

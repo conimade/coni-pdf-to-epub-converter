@@ -1,267 +1,174 @@
 //! Left panel: batch conversion queue with live progress bars and badges.
 
-use windows::Win32::Foundation::RECT;
+use nsh_core::prelude::*;
 
-use super::{colors, rect, width, Fonts, Layout, Painter};
-use crate::app::App;
-use crate::state::{TaskStatus, QueueItem};
+use super::{colors, progress_bar};
+use crate::app::UiState;
+use crate::state::{QueueItem, TaskStatus};
 
-const ROW_HEIGHT: f32 = 80.0;
-const ROW_GAP: f32 = 6.0;
-const HEADER_HEIGHT: f32 = 42.0;
-
-fn row_stride(layout: &Layout) -> i32 {
-    ((ROW_HEIGHT + ROW_GAP) * layout.scale) as i32
-}
-
-fn list_rect(layout: &Layout) -> RECT {
-    let pad = (8.0 * layout.scale) as i32;
-    RECT {
-        left: layout.queue.left + pad,
-        top: layout.queue.top + ((HEADER_HEIGHT * layout.scale) as i32),
-        right: layout.queue.right - pad,
-        bottom: layout.queue.bottom - pad,
+fn badge_colors(status: &TaskStatus) -> (Rgba, Rgba) {
+    match status {
+        TaskStatus::Pending => (colors::PANEL_ALT, colors::MUTED),
+        TaskStatus::Running => (colors::ACCENT_SOFT, colors::ACCENT),
+        TaskStatus::Done => (colors::SUCCESS_SOFT, colors::SUCCESS),
+        TaskStatus::Failed => (colors::DANGER_SOFT, colors::DANGER),
+        TaskStatus::Cancelled => (colors::TRACK, colors::MUTED),
     }
 }
 
-pub fn content_height(app: &App, layout: &Layout) -> i32 {
-    if app.queue.is_empty() {
-        0
-    } else {
-        app.queue.len() as i32 * row_stride(layout) - ((ROW_GAP * layout.scale) as i32)
-    }
-}
-
-pub fn max_scroll(app: &App, layout: &Layout) -> i32 {
-    let list = list_rect(layout);
-    (content_height(app, layout) - super::height(&list)).max(0)
-}
-
-/// Returns the task id of the clicked queue row, if any.
-pub fn hit(app: &App, layout: &Layout, x: i32, y: i32) -> Option<String> {
-    let list = list_rect(layout);
-    if !super::contains(&list, x, y) {
-        return None;
-    }
-    let rel = y - list.top + app.scroll_queue;
-    if rel < 0 {
-        return None;
-    }
-    let stride = row_stride(layout).max(1);
-    let idx = (rel / stride) as usize;
-    if idx >= app.queue.len() {
-        return None;
-    }
-    let within = rel % stride;
-    if within > (ROW_HEIGHT * layout.scale) as i32 {
-        return None;
-    }
-    Some(app.queue[idx].id.clone())
-}
-
-pub fn draw(app: &App, p: &Painter, layout: &Layout, fonts: &Fonts) {
-    let s = layout.scale;
-    let panel = layout.queue;
-    p.round_rect(panel, (10.0 * s) as i32, colors::PANEL, Some(colors::BORDER));
-
-    let pad = (14.0 * s) as i32;
-    let header = rect(
-        panel.left + pad,
-        panel.top + (8.0 * s) as i32,
-        width(&panel) - pad * 2,
-        (28.0 * s) as i32,
-    );
-    let done = app
-        .queue
-        .iter()
-        .filter(|q| q.status == TaskStatus::Done)
-        .count();
-    p.text_left_vcenter(
-        &format!("转换队列（{}）", app.queue.len()),
-        header,
-        colors::TEXT,
-        &fonts.heading,
-    );
-    p.text_right_vcenter(
-        &format!("已完成 {done}/{}", app.queue.len()),
-        header,
-        colors::MUTED,
-        &fonts.small,
-    );
-    p.hline(
-        panel.left,
-        panel.right,
-        panel.top + ((HEADER_HEIGHT * s) as i32),
-        colors::BORDER,
-    );
-
-    let list = list_rect(layout);
-    if app.queue.is_empty() {
-        let r = rect(
-            list.left + (8.0 * s) as i32,
-            list.top + (super::height(&list) / 2 - (40.0 * s) as i32),
-            width(&list) - (16.0 * s) as i32,
-            (80.0 * s) as i32,
-        );
-        p.text(
-            "拖拽 PDF 文件或文件夹到这里\n或点击上方「添加 PDF」开始",
-            r,
-            colors::MUTED,
-            &fonts.normal,
-            windows::Win32::Graphics::Gdi::DT_CENTER.0
-                | windows::Win32::Graphics::Gdi::DT_WORDBREAK.0
-                | windows::Win32::Graphics::Gdi::DT_NOPREFIX.0,
-        );
-        return;
-    }
-
-    let saved = p.clip(list);
-    let stride = row_stride(layout);
-    let row_h = (ROW_HEIGHT * s) as i32;
-    let mut y = list.top - app.scroll_queue;
-    for item in &app.queue {
-        if y + row_h >= list.top && y <= list.bottom {
-            let row = rect(list.left, y, width(&list), row_h);
-            draw_row(app, p, row, item, fonts, s);
-        }
-        y += stride;
-    }
-    p.restore_clip(saved);
-
-    // Thin scrollbar when needed.
-    let max_s = max_scroll(app, layout);
-    if max_s > 0 {
-        let track_x = panel.right - (6.0 * s) as i32;
-        let track = rect(track_x, list.top, (4.0 * s) as i32, super::height(&list));
-        p.round_rect(track, (2.0 * s) as i32, colors::TRACK, None);
-        let ratio = super::height(&list) as f32 / content_height(app, layout).max(1) as f32;
-        let thumb_h = ((super::height(&list) as f32) * ratio).max((24.0 * s) as i32 as f32) as i32;
-        let travel = (super::height(&list) - thumb_h).max(0);
-        let scroll_ratio = app.scroll_queue as f32 / max_s as f32;
-        let thumb_y = list.top + (travel as f32 * scroll_ratio) as i32;
-        p.round_rect(rect(track_x, thumb_y, (4.0 * s) as i32, thumb_h), (2.0 * s) as i32, colors::MUTED, None);
-    }
-}
-
-fn draw_row(app: &App, p: &Painter, row: RECT, item: &QueueItem, fonts: &Fonts, s: f32) {
-    let selected = app.selected.as_deref() == Some(item.id.as_str());
+fn row(state: Signal<UiState>, item: &QueueItem, selected: bool) -> View {
+    let id = item.id.clone();
     let (bg, border) = if selected {
         (colors::SELECTED, colors::ACCENT)
     } else {
         (colors::PANEL_ALT, colors::BORDER)
     };
-    p.round_rect(row, (8.0 * s) as i32, bg, Some(border));
-
-    let pad = (10.0 * s) as i32;
-    let inner_w = width(&row) - pad * 2;
-
-    // Title.
-    p.text(
-        &item.display_name,
-        rect(row.left + pad, row.top + (6.0 * s) as i32, inner_w - (64.0 * s) as i32, (22.0 * s) as i32),
-        colors::TEXT,
-        &fonts.bold_small,
-        windows::Win32::Graphics::Gdi::DT_LEFT.0
-            | windows::Win32::Graphics::Gdi::DT_VCENTER.0
-            | windows::Win32::Graphics::Gdi::DT_SINGLELINE.0
-            | windows::Win32::Graphics::Gdi::DT_NOPREFIX.0
-            | 0x8000,
-    );
-
-    // Status badge.
-    let badge_w = (56.0 * s) as i32;
-    let badge_h = (22.0 * s) as i32;
-    let badge = rect(row.right - pad - badge_w, row.top + (6.0 * s) as i32, badge_w, badge_h);
-    let (badge_bg, badge_fg) = match item.status {
-        TaskStatus::Pending => (colors::TRACK, colors::MUTED),
-        TaskStatus::Running => (colors::ACCENT_SOFT, colors::ACCENT),
-        TaskStatus::Done => (colors::SUCCESS_SOFT, colors::SUCCESS),
-        TaskStatus::Failed => (colors::DANGER_SOFT, colors::DANGER),
-        TaskStatus::Cancelled => (colors::TRACK, colors::MUTED),
-    };
-    p.round_rect(badge, (11.0 * s) as i32, badge_bg, None);
-    p.text_center_vcenter(item.status.badge_text(), badge, badge_fg, &fonts.tiny);
-
-    // Progress bar.
-    let bar_y = row.top + (36.0 * s) as i32;
-    let bar_h = (6.0 * s) as i32;
-    let bar = rect(row.left + pad, bar_y, inner_w, bar_h);
-    p.round_rect(bar, bar_h / 2, colors::TRACK, None);
-    let progress = if item.status == TaskStatus::Running {
-        item.progress()
-    } else {
-        item.progress()
-    };
-    let fill_w = ((inner_w as f32) * progress) as i32;
-    if fill_w > 0 {
-        let color = match item.status {
-            TaskStatus::Done => colors::SUCCESS,
-            TaskStatus::Failed => colors::DANGER,
-            _ => colors::ACCENT,
-        };
-        p.round_rect(
-            rect(bar.left, bar.top, fill_w.max(bar_h), bar_h),
-            bar_h / 2,
-            color,
-            None,
-        );
-    }
-
-    // Status line.
-    let detail = match item.status {
-        TaskStatus::Running => {
-            let stage = if item.stage.is_empty() {
-                "转换中"
-            } else {
-                item.stage.as_str()
-            };
-            format!(
-                "{} · {}/{} 页",
-                stage,
-                item.current_page,
-                item.total_pages.max(item.current_page)
-            )
-        }
-        TaskStatus::Done => {
-            if item.warnings.is_empty() {
-                item.output_path
-                    .as_deref()
-                    .map(|p| format!("已输出: {p}"))
-                    .unwrap_or_else(|| "转换完成".to_string())
-            } else {
-                format!(
-                    "完成（{} 条提示）{}",
-                    item.warnings.len(),
-                    item.output_path
-                        .as_deref()
-                        .map(|p| format!(" → {p}"))
-                        .unwrap_or_default()
-                )
-            }
-        }
-        TaskStatus::Failed => item
-            .error
-            .clone()
-            .unwrap_or_else(|| "转换失败".to_string()),
-        TaskStatus::Cancelled => "已取消".to_string(),
-        TaskStatus::Pending => {
-            if item.overrides.is_empty() {
-                "等待转换".to_string()
-            } else {
-                format!("等待转换 · {} 处单页覆写", item.overrides.len())
-            }
-        }
-    };
-    let detail_color = match item.status {
-        TaskStatus::Failed => colors::DANGER,
+    let (badge_bg, badge_fg) = badge_colors(&item.status);
+    let badge = item.status.badge_text();
+    let progress = item.progress();
+    let fill = match item.status {
         TaskStatus::Done => colors::SUCCESS,
-        TaskStatus::Running => colors::TEXT,
-        _ => colors::MUTED,
+        TaskStatus::Failed => colors::DANGER,
+        _ => colors::ACCENT,
     };
-    p.text_left_vcenter(
-        &detail,
-        rect(row.left + pad, row.top + (46.0 * s) as i32, inner_w, (22.0 * s) as i32),
-        detail_color,
-        &fonts.small,
-    );
+    let detail = if let Some(err) = &item.error {
+        err.clone()
+    } else if item.total_pages > 0 {
+        format!(
+            "{}  {}/{} 页",
+            item.stage, item.current_page, item.total_pages
+        )
+    } else if !item.stage.is_empty() {
+        item.stage.clone()
+    } else {
+        item.path.to_string_lossy().into_owned()
+    };
+    let detail_color = if item.error.is_some() {
+        colors::DANGER
+    } else {
+        colors::MUTED
+    };
+
+    view()
+        .w_full()
+        .flex_col()
+        .gap(px(6.0))
+        .p(px(10.0))
+        .rounded(px(8.0))
+        .bg(bg)
+        .border(px(1.0))
+        .border_color(border)
+        .active(|s| s.opacity(0.85))
+        .on_press(move || {
+            let id = id.clone();
+            state.update(|s| s.select_task(id));
+        })
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    text(item.display_name.clone())
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(colors::TEXT),
+                )
+                .child(
+                    view()
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded(px(10.0))
+                        .bg(badge_bg)
+                        .child(
+                            text(badge)
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(badge_fg),
+                        ),
+                ),
+        )
+        .child(
+            text(detail)
+                .text_size(px(11.0))
+                .text_color(detail_color),
+        )
+        .child(progress_bar(progress, fill, 6.0))
+}
+
+/// Build the queue panel.
+pub fn build(state: Signal<UiState>, s: &UiState) -> View {
+    let total = s.queue.len();
+    let done = s
+        .queue
+        .iter()
+        .filter(|q| q.status == TaskStatus::Done)
+        .count();
+    let selected_id = s.selected.clone();
+
+    let header = view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .px(px(14.0))
+        .py(px(12.0))
+        .child(
+            text(format!("转换队列 ({total})"))
+                .text_size(px(15.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(colors::TEXT),
+        )
+        .child(
+            text(format!("已完成 {done}/{total}"))
+                .text_size(px(12.0))
+                .text_color(colors::MUTED),
+        );
+
+    let body: AnyElement = if s.queue.is_empty() {
+        view()
+            .w_full()
+            .h_full()
+            .items_center()
+            .justify_center()
+            .p(px(16.0))
+            .child(
+                text("拖拽 PDF 文件或文件夹到窗口\n或点击上方「添加 PDF」并开始")
+                    .text_size(px(13.0))
+                    .text_color(colors::MUTED)
+                    .text_center(),
+            )
+            .into_element()
+    } else {
+        let rows: Vec<View> = s
+            .queue
+            .iter()
+            .map(|item| {
+                let is_sel = selected_id.as_deref() == Some(item.id.as_str());
+                row(state, item, is_sel)
+            })
+            .collect();
+        scroll()
+            .w_full()
+            .flex_1()
+            .p(px(8.0))
+            .gap(px(6.0))
+            .children(rows)
+            .into_element()
+    };
+
+    view()
+        .w_full()
+        .h_full()
+        .flex_col()
+        .rounded(px(10.0))
+        .bg(colors::PANEL)
+        .border(px(1.0))
+        .border_color(colors::BORDER)
+        .overflow_hidden()
+        .child(header)
+        .child(view().w_full().h(px(1.0)).bg(colors::BORDER))
+        .child(body)
 }

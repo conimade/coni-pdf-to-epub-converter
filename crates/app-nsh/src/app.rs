@@ -1,104 +1,85 @@
-//! Runtime application object and thread bridge.
+//! Runtime application state and thread bridge for the NSH shell.
 //!
-//! The UI thread owns [`App`]; background threads only communicate through
-//! [`Waker`], which pushes an [`AppEvent`] into the crossbeam channel and posts
-//! `WM_APP_WAKE` to the main window so the message loop wakes immediately.
+//! The NSH engine thread owns [`UiState`]; background threads only
+//! communicate through [`Waker`], which pushes an [`AppEvent`] into a
+//! crossbeam channel. A periodic timer on the engine thread drains the
+//! channel and applies events to the reactive state.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 
-use core_pipeline::error::PipelineError;
 use core_pipeline::model::PageRoute;
 use core_pipeline::model_mgr::{DownloadProgress, ModelManager};
 use core_pipeline::pipeline::{
     inspect_pdf, render_page_thumbnail, CancellationToken, ConversionPipeline, PipelineEvent,
 };
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::Sender;
 
-use crate::state::AppEvent;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
-
-pub const WM_APP_WAKE: u32 = WM_APP + 1;
+use crate::state::{
+    apply_pipeline_event, collect_pdf_files, query_model_info, route_label, AppEvent, AppSettings,
+    DownloadState, EventEffect, ModelInfo, PreviewState, QueueItem, TaskStatus,
+};
 
 /// Cloneable handle used by worker threads to notify the UI thread.
 #[derive(Clone)]
 pub struct Waker {
     tx: Sender<AppEvent>,
-    hwnd: isize,
 }
 
 impl Waker {
-    pub fn new(hwnd: HWND, tx: Sender<AppEvent>) -> Self {
-        Self {
-            tx,
-            hwnd: hwnd.0 as isize,
-        }
+    pub fn new(tx: Sender<AppEvent>) -> Self {
+        Self { tx }
     }
 
     pub fn send(&self, ev: AppEvent) {
         let _ = self.tx.send(ev);
-        unsafe {
-            let hwnd = HWND(self.hwnd as *mut core::ffi::c_void);
-            let _ = PostMessageW(hwnd, WM_APP_WAKE, WPARAM(0), LPARAM(0));
-        }
     }
 }
 
-pub struct App {
-    pub waker: Waker,
-    pub rx: Receiver<AppEvent>,
-    pub settings: crate::state::AppSettings,
-    pub queue: Vec<crate::state::QueueItem>,
+/// All mutable application state owned by the NSH engine thread.
+#[derive(Clone)]
+pub struct UiState {
+    pub settings: AppSettings,
+    pub queue: Vec<QueueItem>,
     pub selected: Option<String>,
-    pub preview: crate::state::PreviewState,
+    pub preview: PreviewState,
     pub next_id: u64,
     pub status_message: String,
-    pub model_info: crate::state::ModelInfo,
-    pub download: crate::state::DownloadState,
+    pub model_info: ModelInfo,
+    pub download: DownloadState,
     pub show_model_dialog: bool,
     pub worker_running: bool,
     pub cancel_token: Option<CancellationToken>,
-    pub scroll_queue: i32,
-    pub scroll_preview: i32,
     pub pending_reconvert: Option<String>,
-    pub dpi_scale: f32,
+    waker: Waker,
     /// Guard so repeated model status checks do not spawn duplicates.
     model_check_running: Arc<AtomicBool>,
 }
 
-impl App {
-    pub fn new(hwnd: HWND, tx: Sender<AppEvent>, rx: Receiver<AppEvent>) -> Self {
-        let waker = Waker::new(hwnd, tx);
+impl UiState {
+    pub fn new(tx: Sender<AppEvent>) -> Self {
         Self {
-            waker,
-            rx,
-            settings: crate::state::AppSettings::default(),
+            settings: AppSettings::default(),
             queue: Vec::new(),
             selected: None,
-            preview: crate::state::PreviewState::default(),
+            preview: PreviewState::default(),
             next_id: 1,
             status_message: "拖拽 PDF 文件或文件夹到窗口即可开始".to_string(),
-            model_info: crate::state::ModelInfo::default(),
-            download: crate::state::DownloadState::default(),
+            model_info: ModelInfo::default(),
+            download: DownloadState::default(),
             show_model_dialog: false,
             worker_running: false,
             cancel_token: None,
-            scroll_queue: 0,
-            scroll_preview: 0,
             pending_reconvert: None,
-            dpi_scale: 1.0,
+            waker: Waker::new(tx),
             model_check_running: Arc::new(AtomicBool::new(false)),
         }
     }
 
     pub fn spawn_model_check(&self) {
-        if self
-            .model_check_running
-            .swap(true, Ordering::SeqCst)
-        {
+        if self.model_check_running.swap(true, Ordering::SeqCst) {
             return;
         }
         let waker = self.waker.clone();
@@ -109,7 +90,7 @@ impl App {
                 Some(dir) if !dir.trim().is_empty() => ModelManager::with_dir(dir),
                 _ => ModelManager::new(),
             };
-            let info = crate::state::query_model_info(&mgr);
+            let info = query_model_info(&mgr);
             guard.store(false, Ordering::SeqCst);
             waker.send(AppEvent::ModelInfo(info));
         });
@@ -117,7 +98,7 @@ impl App {
 
     /// Add files/folders (from drag-drop or file dialog) to the queue.
     pub fn add_paths(&mut self, inputs: &[PathBuf]) {
-        let pdfs = crate::state::collect_pdf_files(inputs);
+        let pdfs = collect_pdf_files(inputs);
         if pdfs.is_empty() {
             self.status_message = "未找到可转换的 PDF 文件".to_string();
             return;
@@ -130,7 +111,7 @@ impl App {
                 if id.is_none() {
                     id = Some(task_id.clone());
                 }
-                self.queue.push(crate::state::QueueItem::new(task_id, path));
+                self.queue.push(QueueItem::new(task_id, path));
             }
             id
         };
@@ -142,7 +123,7 @@ impl App {
         }
     }
 
-    pub fn selected_item(&self) -> Option<&crate::state::QueueItem> {
+    pub fn selected_item(&self) -> Option<&QueueItem> {
         let id = self.selected.as_deref()?;
         self.queue.iter().find(|q| q.id == id)
     }
@@ -156,8 +137,7 @@ impl App {
         let path = item.path.clone();
         let cfg = item.build_config(&self.settings.base_config());
         self.selected = Some(id.clone());
-        self.scroll_preview = 0;
-        self.preview = crate::state::PreviewState {
+        self.preview = PreviewState {
             task_id: id.clone(),
             inspection: None,
             thumbs: Vec::new(),
@@ -189,17 +169,11 @@ impl App {
         });
     }
 
-    /// Process all pending background events. Returns `true` if a repaint is
-    /// needed.
-    pub fn handle_events(&mut self) -> bool {
-        let events: Vec<AppEvent> = self.rx.try_iter().collect();
-        if events.is_empty() {
-            return false;
-        }
+    /// Apply all pending background events.
+    pub fn handle_events(&mut self, events: Vec<AppEvent>) {
         for ev in events {
             self.handle_event(ev);
         }
-        true
     }
 
     fn handle_event(&mut self, ev: AppEvent) {
@@ -210,7 +184,7 @@ impl App {
                     let Some(item) = self.queue.iter_mut().find(|q| q.id == task_id) else {
                         return;
                     };
-                    crate::state::apply_pipeline_event(item, &pe)
+                    apply_pipeline_event(item, &pe)
                 };
                 match &pe {
                     PipelineEvent::TaskCompleted { output_path, .. } => {
@@ -232,7 +206,7 @@ impl App {
                     }
                     _ => {}
                 }
-                if effect == crate::state::EventEffect::OpenModelDialog {
+                if effect == EventEffect::OpenModelDialog {
                     self.show_model_dialog = true;
                 }
             }
@@ -300,7 +274,7 @@ impl App {
                     let still_exists = self
                         .queue
                         .iter()
-                        .any(|q| q.id == id && q.status == crate::state::TaskStatus::Pending);
+                        .any(|q| q.id == id && q.status == TaskStatus::Pending);
                     if still_exists && !self.worker_running {
                         self.start_single(id);
                     }
@@ -317,7 +291,7 @@ impl App {
     /// Start converting all unfinished queue items.
     pub fn start_batch(&mut self) {
         if self.worker_running {
-            self.status_message = "已有任务正在转换，请等待完成或先取消".to_string();
+            self.status_message = "正在批量转换，请等待完成或取消".to_string();
             return;
         }
         if self.queue.is_empty() {
@@ -327,7 +301,7 @@ impl App {
         let mut ids: Vec<String> = self
             .queue
             .iter()
-            .filter(|q| q.status != crate::state::TaskStatus::Done)
+            .filter(|q| q.status != TaskStatus::Done)
             .map(|q| q.id.clone())
             .collect();
         if ids.is_empty() {
@@ -342,7 +316,7 @@ impl App {
             });
         if needs_ocr && self.model_gate_blocks_ocr() {
             self.show_model_dialog = true;
-            self.status_message = "需要先下载离线 OCR 模型".to_string();
+            self.status_message = "需要先下载 OCR 模型".to_string();
             return;
         }
         self.spawn_worker_for(&ids);
@@ -355,7 +329,7 @@ impl App {
                 item.reset_for_run();
             }
             self.pending_reconvert = Some(id);
-            self.status_message = "当前任务完成后将重新转换所选文件".to_string();
+            self.status_message = "当前任务完成后将重转所选文件".to_string();
             return;
         }
         let Some(item) = self.queue.iter().find(|q| q.id == id) else {
@@ -373,7 +347,7 @@ impl App {
                 item.reset_for_run();
             }
             self.show_model_dialog = true;
-            self.status_message = "需要先下载离线 OCR 模型".to_string();
+            self.status_message = "需要先下载 OCR 模型".to_string();
             return;
         }
         self.spawn_worker_for(&[id]);
@@ -408,9 +382,10 @@ impl App {
                 if token.is_cancelled() {
                     break;
                 }
-                let mut pipeline =
-                    ConversionPipeline::new(cfg, ptx.clone(), token.clone());
-                if let Err(PipelineError::Cancelled) = pipeline.run_task(&id, &path) {
+                let mut pipeline = ConversionPipeline::new(cfg, ptx.clone(), token.clone());
+                if let Err(core_pipeline::error::PipelineError::Cancelled) =
+                    pipeline.run_task(&id, &path)
+                {
                     break;
                 }
             }
@@ -422,7 +397,7 @@ impl App {
     pub fn cancel_batch(&mut self) {
         if let Some(token) = &self.cancel_token {
             token.cancel();
-            self.status_message = "正在取消任务…".to_string();
+            self.status_message = "已请求取消转换".to_string();
         }
     }
 
@@ -444,9 +419,9 @@ impl App {
         };
         page.effective_route = new_route.clone();
         self.status_message = format!(
-            "第 {} 页切换为 {}，正在重新转换…",
+            "第 {} 页切换为 {}，正在重新转换",
             page_idx + 1,
-            crate::state::route_label(&new_route)
+            route_label(&new_route)
         );
         self.start_single(selected_id);
     }
@@ -455,7 +430,7 @@ impl App {
         if self.download.active {
             return;
         }
-        self.download = crate::state::DownloadState {
+        self.download = DownloadState {
             active: true,
             ..Default::default()
         };
@@ -480,7 +455,7 @@ impl App {
                 })
                 .map_err(|e| e.to_string());
             waker.send(AppEvent::ModelDownloadDone(res));
-            let info = crate::state::query_model_info(&mgr);
+            let info = query_model_info(&mgr);
             waker.send(AppEvent::ModelInfo(info));
         });
     }
@@ -494,5 +469,3 @@ fn pipeline_task_id(ev: &PipelineEvent) -> &str {
         | PipelineEvent::TaskFailed { task_id, .. } => task_id,
     }
 }
-
-
