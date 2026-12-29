@@ -56,19 +56,35 @@ pub fn default_library_candidates() -> Vec<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join(&file));
-            candidates.push(dir.join("assets").join(&file));
-            // cargo target/debug/exe -> workspace root/assets
-            if let Some(ws) = dir.parent().and_then(|p| p.parent()) {
-                candidates.push(ws.join("assets").join(&file));
+            // Walk up from the executable directory: covers Cargo's
+            // target/<profile>/build/<pkg>/<hash>/out test executables as
+            // well as installed layouts (`<app>/assets/pdfium.dll`).
+            let mut cursor = Some(dir);
+            for _ in 0..8 {
+                let Some(d) = cursor else { break };
+                candidates.push(d.join("assets").join(&file));
+                cursor = d.parent();
             }
         }
     }
+
+    // Development fallback: the workspace `assets/` directory next to the
+    // crate source (crates/core-pipeline -> ../../assets).
+    let manifest_assets = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("assets")
+        .join(&file);
+    candidates.push(manifest_assets);
 
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd.join("assets").join(&file));
         candidates.push(cwd.join(&file));
     }
 
+    // De-duplicate while preserving priority order.
+    let mut seen = std::collections::HashSet::new();
+    candidates.retain(|p| seen.insert(p.clone()));
     candidates
 }
 
@@ -194,7 +210,7 @@ impl PdfiumLoader {
     }
 
     /// Get a single page by 0-based index.
-    pub fn page<'a>(&'a self, doc: &'a PdfDocument<'a>, index: usize) -> Result<PdfPage<'a>> {
+    pub fn page<'a>(&self, doc: &PdfDocument<'a>, index: usize) -> Result<PdfPage<'a>> {
         let total = Self::page_count(doc);
         if index >= total {
             return Err(PipelineError::PageOutOfRange {

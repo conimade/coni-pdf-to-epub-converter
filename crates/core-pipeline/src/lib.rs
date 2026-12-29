@@ -10,4 +10,5 @@ pub mod model;
 pub mod model_mgr;
 pub mod ocr_engine;
 pub mod pdf_loader;
+pub mod pipeline;
 pub mod text_extract;

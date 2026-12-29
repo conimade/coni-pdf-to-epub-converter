@@ -130,6 +130,10 @@ impl HeaderFooterTemplates {
         &self.templates
     }
 
+    pub fn sampled_pages(&self) -> usize {
+        self.sampled_pages
+    }
+
     /// Check whether a line lies in the top/bottom 8% margin and matches a
     /// repeated template.
     pub fn is_header_footer(&self, line: &TextLine, page_height: f32) -> bool {
@@ -473,8 +477,8 @@ pub fn heading_level(line: &TextLine, base_size: f32) -> Option<u8> {
 
 /// Convert a live Pdfium page into a [`TextPage`] (chars + non-fullscreen
 /// inline images encoded as PNG).
-pub fn extract_text_page<'a>(
-    doc: &'a PdfDocument<'a>,
+pub fn extract_text_page(
+    doc: &PdfDocument<'_>,
     page: &PdfPage,
     page_index: usize,
 ) -> Result<TextPage> {
@@ -729,8 +733,8 @@ pub fn collect_assets(pages: &[TextPage]) -> Vec<ImageAsset> {
 }
 
 /// Extract vector pages from a document (helper used by the pipeline).
-pub fn extract_document_pages<'a>(
-    doc: &'a PdfDocument<'a>,
+pub fn extract_document_pages(
+    doc: &PdfDocument<'_>,
     page_count: usize,
 ) -> Result<Vec<TextPage>> {
     let mut pages = Vec::with_capacity(page_count);

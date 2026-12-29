@@ -62,7 +62,7 @@
   - **目标**：将 `BookDocument` 序列化为标准 EPUB 3.0 ZIP 包（严格保证 `mimetype` 首文件无压缩存储，生成 `META-INF/container.xml`、`content.opf`、`toc.ncx`、`nav.xhtml`、样式表与章节 XHTML）；写入目标路径时先写 `.tmp` 再原子重命名，重名自动追加序号。
   - **验收标准**：单元测试生成 EPUB 文件并校验 ZIP 条目结构、XML 合法性及重名防覆盖逻辑。
 
-- [ ] **T10: 串联逐页混合路由转换流水线 (`core-pipeline/src/pipeline.rs`)**
+- [x] **T10: 串联逐页混合路由转换流水线 (`core-pipeline/src/pipeline.rs`)**
   - **目标**：整合 `PdfiumLoader` -> `PageClassifier` -> `TextExtractor` / `OcrEngine` -> `EpubWriter`，通过 `crossbeam-channel` 发送逐页进度与检测结果事件，支持取消令牌（CancellationToken）与单页手动模式覆写。
   - **验收标准**：集成测试验证混合路由调度逻辑与中途取消任务的即时响应。
 
