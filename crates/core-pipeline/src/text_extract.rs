@@ -1,0 +1,934 @@
+//! Vector text extraction, layout reconstruction, header/footer filtering,
+//! heading detection and inline illustration extraction.
+//!
+//! The geometry pipeline (`cluster_lines` → `merge_lines_to_paragraphs` →
+//! `extract_chapters`) is deliberately independent from `pdfium-render` so it
+//! can be unit-tested with synthetic character boxes.
+
+use std::collections::{HashMap, HashSet};
+use std::io::Cursor;
+
+use pdfium_render::prelude::*;
+use serde::{Deserialize, Serialize};
+
+use crate::error::{PipelineError, Result};
+use crate::model::{Chapter, ContentBlock, ImageAsset};
+
+/// A single character with its top-down bounding box in PDF points.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TextChar {
+    pub text: char,
+    /// Left X.
+    pub x0: f32,
+    /// Top Y (top-down, 0 at page top).
+    pub y0: f32,
+    /// Right X.
+    pub x1: f32,
+    /// Bottom Y.
+    pub y1: f32,
+    pub font_size: f32,
+}
+
+impl TextChar {
+    pub fn width(&self) -> f32 {
+        self.x1 - self.x0
+    }
+    pub fn height(&self) -> f32 {
+        self.y1 - self.y0
+    }
+    pub fn center_y(&self) -> f32 {
+        (self.y0 + self.y1) * 0.5
+    }
+}
+
+/// An inline image placed on a page.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PageImage {
+    pub asset_id: String,
+    pub file_name: String,
+    pub media_type: String,
+    pub data: Vec<u8>,
+    /// Top-down bounding box in PDF points.
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl PageImage {
+    pub fn bottom(&self) -> f32 {
+        self.y + self.height
+    }
+}
+
+/// A physical text line: characters clustered by Y, sorted by X.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TextLine {
+    pub text: String,
+    pub x0: f32,
+    pub x1: f32,
+    /// Top Y (top-down).
+    pub y0: f32,
+    /// Bottom Y (top-down).
+    pub y1: f32,
+    pub font_size: f32,
+    pub char_count: usize,
+}
+
+impl TextLine {
+    pub fn center_y(&self) -> f32 {
+        (self.y0 + self.y1) * 0.5
+    }
+    /// Dominant font size used for heading heuristics (max char font size).
+    pub fn max_font_size(&self) -> f32 {
+        self.font_size
+    }
+}
+
+/// A merged logical paragraph.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Paragraph {
+    pub text: String,
+    pub indent: bool,
+    /// Top Y coordinate of the paragraph's first line (top-down points).
+    pub y: f32,
+}
+
+/// Extracted content of a single vector page.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TextPage {
+    pub page_index: usize,
+    pub width: f32,
+    pub height: f32,
+    pub chars: Vec<TextChar>,
+    pub images: Vec<PageImage>,
+}
+
+/// Remove digits and normalize whitespace so `第 12 页` and `第 13 页`
+/// collapse into the same header/footer template `第 # 页`.
+pub fn normalize_header_footer_text(text: &str) -> String {
+    let normalized: String = text
+        .chars()
+        .map(|c| if c.is_ascii_digit() || ('０'..='９').contains(&c) { '#' } else { c })
+        .collect();
+    normalized.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Header/footer templates detected from sampled pages.
+#[derive(Debug, Clone, Default)]
+pub struct HeaderFooterTemplates {
+    templates: HashSet<String>,
+    sampled_pages: usize,
+}
+
+impl HeaderFooterTemplates {
+    pub fn is_empty(&self) -> bool {
+        self.templates.is_empty()
+    }
+
+    pub fn templates(&self) -> &HashSet<String> {
+        &self.templates
+    }
+
+    /// Check whether a line lies in the top/bottom 8% margin and matches a
+    /// repeated template.
+    pub fn is_header_footer(&self, line: &TextLine, page_height: f32) -> bool {
+        if self.templates.is_empty() || page_height <= 0.0 {
+            return false;
+        }
+        let in_margin = line.y0 <= page_height * 0.08 || line.y1 >= page_height * 0.92;
+        if !in_margin {
+            return false;
+        }
+        self.templates
+            .contains(&normalize_header_footer_text(&line.text))
+    }
+}
+
+/// Inspect the first `max_sample` (default 20) pages to find repeated header /
+/// footer text. A template must appear in the margin of >= 40% of sampled pages.
+pub fn detect_header_footer_templates(pages: &[&TextPage], max_sample: usize) -> HeaderFooterTemplates {
+    let sample_pages = max_sample.max(1);
+    let sampled: Vec<&TextPage> = pages.iter().take(sample_pages).copied().collect();
+    // Repetition across pages is the signal; a single page has no repetition.
+    if sampled.len() < 2 {
+        return HeaderFooterTemplates::default();
+    }
+    // template -> set of page indices where it appears in the margin
+    let mut occurrences: HashMap<String, HashSet<usize>> = HashMap::new();
+    for (idx, page) in sampled.iter().enumerate() {
+        let h = page.height;
+        if h <= 0.0 {
+            continue;
+        }
+        for line in cluster_lines(&page.chars) {
+            let in_margin = line.y0 <= h * 0.08 || line.y1 >= h * 0.92;
+            if !in_margin {
+                continue;
+            }
+            let key = normalize_header_footer_text(&line.text);
+            if key.is_empty() {
+                continue;
+            }
+            occurrences.entry(key).or_default().insert(idx);
+        }
+    }
+    let threshold = ((sampled.len() as f32) * 0.4).ceil() as usize;
+    let templates = occurrences
+        .into_iter()
+        .filter(|(_, pages_with)| pages_with.len() >= threshold.max(1))
+        .map(|(k, _)| k)
+        .collect();
+    HeaderFooterTemplates {
+        templates,
+        sampled_pages: sampled.len(),
+    }
+}
+
+/// Cluster characters into physical lines by Y center with tolerance
+/// `0.3 * font_size`, then sort characters within a line by X.
+pub fn cluster_lines(chars: &[TextChar]) -> Vec<TextLine> {
+    let mut filtered: Vec<&TextChar> = chars
+        .iter()
+        .filter(|c| !matches!(c.text, '\n' | '\r' | '\u{0000}'))
+        .collect();
+    // Ignore whitespace-only chars with degenerate bounds for clustering,
+    // but keep spaces with valid width if present.
+    filtered.retain(|c| !c.text.is_whitespace() || c.width() > 0.0);
+
+    // Sort by vertical center first for deterministic clustering.
+    filtered.sort_by(|a, b| {
+        a.center_y()
+            .partial_cmp(&b.center_y())
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.x0.partial_cmp(&b.x0).unwrap_or(std::cmp::Ordering::Equal))
+    });
+
+    let mut groups: Vec<Vec<&TextChar>> = Vec::new();
+    let mut group_center = 0.0f32;
+    let mut group_font = 0.0f32;
+    for ch in filtered {
+        let fs = ch.font_size.max(1.0);
+        let cy = ch.center_y();
+        if let Some(last) = groups.last_mut() {
+            let tol = 0.3 * group_font.max(fs).max(1.0);
+            if (cy - group_center).abs() <= tol {
+                last.push(ch);
+                // running average weighted by count
+                let n = last.len() as f32;
+                group_center = group_center + (cy - group_center) / n;
+                group_font = (group_font + fs) * 0.5;
+                continue;
+            }
+        }
+        groups.push(vec![ch]);
+        group_center = cy;
+        group_font = fs;
+    }
+
+    let mut lines: Vec<TextLine> = groups
+        .into_iter()
+        .map(|mut group| {
+            group.sort_by(|a, b| {
+                a.x0
+                    .partial_cmp(&b.x0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let mut text = String::new();
+            let mut max_fs = 0.0f32;
+            let mut sum_fs = 0.0f32;
+            let mut count = 0usize;
+            for ch in &group {
+                text.push(ch.text);
+                max_fs = max_fs.max(ch.font_size);
+                if !ch.text.is_whitespace() {
+                    sum_fs += ch.font_size;
+                    count += 1;
+                }
+            }
+            let x0 = group
+                .iter()
+                .map(|c| c.x0)
+                .fold(f32::INFINITY, f32::min);
+            let x1 = group
+                .iter()
+                .map(|c| c.x1)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let y0 = group
+                .iter()
+                .map(|c| c.y0)
+                .fold(f32::INFINITY, f32::min);
+            let y1 = group
+                .iter()
+                .map(|c| c.y1)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let font_size = if count > 0 {
+                sum_fs / count as f32
+            } else {
+                max_fs
+            };
+            TextLine {
+                text: text.trim().to_string(),
+                x0,
+                x1,
+                y0,
+                y1,
+                font_size: if font_size > 0.0 { font_size } else { max_fs.max(1.0) },
+                char_count: count,
+            }
+        })
+        .filter(|l| !l.text.is_empty())
+        .collect();
+
+    lines.sort_by(|a, b| {
+        a.center_y()
+            .partial_cmp(&b.center_y())
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.x0.partial_cmp(&b.x0).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    lines
+}
+
+fn median(mut values: Vec<f32>) -> f32 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = values.len();
+    if n % 2 == 1 {
+        values[n / 2]
+    } else {
+        (values[n / 2 - 1] + values[n / 2]) * 0.5
+    }
+}
+
+/// Lower median: prefers the smaller side for even sample counts so a single
+/// oversized paragraph gap does not distort the estimated normal line gap.
+fn lower_median(mut values: Vec<f32>) -> f32 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    values[(values.len() - 1) / 2]
+}
+
+fn ends_with_sentence_punct(s: &str) -> bool {
+    s.chars()
+        .rev()
+        .find(|c| !c.is_whitespace())
+        .map(|c| matches!(c, '。' | '”' | '！' | '？' | '.' | '!' | '?' | '；' | ';'))
+        .unwrap_or(false)
+}
+
+/// Join two wrapped line fragments: direct concatenation for Chinese, a space
+/// for ASCII word boundaries, and de-hyphenation for English line breaks.
+pub fn join_wrapped_text(prev: &str, next: &str) -> String {
+    let prev = prev.trim_end();
+    let next = next.trim_start();
+    if prev.is_empty() {
+        return next.to_string();
+    }
+    if next.is_empty() {
+        return prev.to_string();
+    }
+    let last = prev.chars().last().unwrap();
+    let first = next.chars().next().unwrap();
+    if last == '-' && prev.chars().rev().nth(1).map(|c| c.is_alphabetic()).unwrap_or(false) {
+        let mut s = prev.to_string();
+        s.pop();
+        s.push_str(next);
+        return s;
+    }
+    if (last.is_ascii_alphanumeric() || last == ',' || last == '.')
+        && (first.is_ascii_alphanumeric())
+    {
+        format!("{prev} {next}")
+    } else {
+        format!("{prev}{next}")
+    }
+}
+
+/// Merge physical lines into logical paragraphs.
+///
+/// Split rules:
+/// * vertical line gap > 1.4 × normal (median) line gap;
+/// * previous line ends with sentence punctuation AND next line has a
+///   first-line indent (delta_x >= 1.5 × font_size).
+pub fn merge_lines_to_paragraphs(lines: &[TextLine]) -> Vec<Paragraph> {
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let mut sorted: Vec<&TextLine> = lines.iter().collect();
+    sorted.sort_by(|a, b| {
+        a.center_y()
+            .partial_cmp(&b.center_y())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let body_left = sorted
+        .iter()
+        .map(|l| l.x0)
+        .fold(f32::INFINITY, f32::min);
+
+    // Normal line gap = median of consecutive center-to-center gaps.
+    let mut gaps: Vec<f32> = Vec::new();
+    for pair in sorted.windows(2) {
+        let g = pair[1].center_y() - pair[0].center_y();
+        if g > 0.0 {
+            gaps.push(g);
+        }
+    }
+    let font_sizes: Vec<f32> = sorted.iter().map(|l| l.font_size.max(1.0)).collect();
+    let typical_font = median(font_sizes).max(1.0);
+    // Cap the estimated normal gap near typical line leading so sparse pages
+    // (e.g. one heading and one body line) still split correctly.
+    let normal_gap = if gaps.is_empty() {
+        typical_font * 1.2
+    } else {
+        lower_median(gaps).min(typical_font * 1.3)
+    };
+
+    let mut paragraphs: Vec<Paragraph> = Vec::new();
+    let mut current = String::new();
+    let mut current_indent = false;
+    let mut current_y = 0.0f32;
+    let mut prev_line: Option<&TextLine> = None;
+
+    let flush = |paragraphs: &mut Vec<Paragraph>,
+                 current: &mut String,
+                 indent: bool,
+                 y: f32| {
+        let trimmed = current.trim();
+        if !trimmed.is_empty() {
+            paragraphs.push(Paragraph {
+                text: trimmed.to_string(),
+                indent,
+                y,
+            });
+        }
+        current.clear();
+    };
+
+    for line in sorted {
+        match prev_line {
+            None => {
+                current = line.text.clone();
+                current_indent = line.x0 - body_left >= 1.5 * line.font_size.max(1.0);
+                current_y = line.y0;
+            }
+            Some(prev) => {
+                let gap = line.center_y() - prev.center_y();
+                let indent = line.x0 - body_left >= 1.5 * line.font_size.max(1.0);
+                let large_gap = gap > normal_gap * 1.4;
+                let punct_indent_split = ends_with_sentence_punct(&prev.text) && indent;
+                if large_gap || punct_indent_split {
+                    flush(&mut paragraphs, &mut current, current_indent, current_y);
+                    current = line.text.clone();
+                    current_indent = indent;
+                    current_y = line.y0;
+                } else {
+                    let joined = join_wrapped_text(&current, &line.text);
+                    current = joined;
+                }
+            }
+        }
+        prev_line = Some(line);
+    }
+    flush(&mut paragraphs, &mut current, current_indent, current_y);
+    paragraphs
+}
+
+/// Compute the base body font size: character-count weighted mode of line
+/// font sizes (rounded to 0.5pt buckets).
+pub fn detect_base_font_size(lines: &[TextLine]) -> f32 {
+    let mut buckets: HashMap<i32, usize> = HashMap::new();
+    for line in lines {
+        let key = (line.font_size * 2.0).round() as i32;
+        *buckets.entry(key).or_default() += line.char_count.max(1);
+    }
+    buckets
+        .into_iter()
+        .max_by_key(|(_, count)| *count)
+        .map(|(k, _)| k as f32 / 2.0)
+        .unwrap_or(12.0)
+}
+
+/// Heading level for a line, or `None` if it is body text.
+pub fn heading_level(line: &TextLine, base_size: f32) -> Option<u8> {
+    if base_size <= 0.0 {
+        return None;
+    }
+    let ratio = line.font_size / base_size;
+    if ratio < 1.25 {
+        return None;
+    }
+    Some(if ratio >= 1.6 {
+        1
+    } else if ratio >= 1.4 {
+        2
+    } else {
+        3
+    })
+}
+
+/// Convert a live Pdfium page into a [`TextPage`] (chars + non-fullscreen
+/// inline images encoded as PNG).
+pub fn extract_text_page<'a>(
+    doc: &'a PdfDocument<'a>,
+    page: &PdfPage,
+    page_index: usize,
+) -> Result<TextPage> {
+    let page_w = page.width().value;
+    let page_h = page.height().value;
+    let mut chars = Vec::new();
+
+    if let Ok(text) = page.text() {
+        for ch in text.chars().iter() {
+            let Some(c) = ch.unicode_char() else {
+                continue;
+            };
+            if c == '\r' || c == '\n' || c == '\u{0000}' {
+                continue;
+            }
+            let rect = match ch.loose_bounds() {
+                Ok(r) => r,
+                Err(_) => continue,
+            };
+            let font_size = ch.scaled_font_size().value;
+            let x0 = rect.left().value;
+            let x1 = rect.right().value;
+            // PDF coordinates are bottom-up; convert to top-down.
+            let y0 = page_h - rect.top().value;
+            let y1 = page_h - rect.bottom().value;
+            chars.push(TextChar {
+                text: c,
+                x0,
+                y0,
+                x1,
+                y1,
+                font_size: if font_size > 0.0 { font_size } else { 12.0 },
+            });
+        }
+    }
+
+    let mut images = Vec::new();
+    let page_area = (page_w * page_h).max(1.0);
+    let objects = page.objects();
+    let object_count = objects.len();
+    for oi in 0..object_count {
+        let Ok(obj) = objects.get(oi) else {
+            continue;
+        };
+        let Some(img) = obj.as_image_object() else {
+            continue;
+        };
+        let quad = match img.bounds() {
+            Ok(q) => q,
+            Err(_) => continue,
+        };
+        let left = quad.left().value;
+        let right = quad.right().value;
+        let top_pdf = quad.top().value;
+        let bottom_pdf = quad.bottom().value;
+        let w = (right - left).abs();
+        let h = (top_pdf - bottom_pdf).abs();
+        if w <= 1.0 || h <= 1.0 {
+            continue;
+        }
+        // Skip full-page background / scan images.
+        if (w * h) / page_area > 0.70 {
+            continue;
+        }
+        let dyn_img = match img.get_processed_image(doc) {
+            Ok(i) => i,
+            Err(_) => continue,
+        };
+        let mut cursor = Cursor::new(Vec::new());
+        if dyn_img
+            .write_to(&mut cursor, image::ImageFormat::Png)
+            .is_err()
+        {
+            continue;
+        }
+        let asset_id = format!("img-p{}-{}", page_index, images.len() + 1);
+        images.push(PageImage {
+            asset_id: asset_id.clone(),
+            file_name: format!("{asset_id}.png"),
+            media_type: "image/png".to_string(),
+            data: cursor.into_inner(),
+            x: left,
+            y: page_h - top_pdf,
+            width: w,
+            height: h,
+        });
+    }
+
+    Ok(TextPage {
+        page_index,
+        width: page_w,
+        height: page_h,
+        chars,
+        images,
+    })
+}
+
+/// Build semantic chapters from vector pages (T05 + T06 combined pipeline).
+///
+/// Steps:
+/// 1. Detect repeated header/footer templates from the first 20 pages.
+/// 2. Cluster chars into lines and drop header/footer lines.
+/// 3. Compute body base font size and split headings (>= 1.25× base).
+/// 4. Merge remaining lines into paragraphs, inserting page images by Y order.
+pub fn extract_chapters(pages: &[TextPage], fallback_title: &str) -> Vec<Chapter> {
+    let page_refs: Vec<&TextPage> = pages.iter().collect();
+    let hf = detect_header_footer_templates(&page_refs, 20);
+
+    // First pass: lines per page with headers/footers removed.
+    let mut page_lines: Vec<Vec<TextLine>> = Vec::with_capacity(pages.len());
+    let mut all_lines: Vec<TextLine> = Vec::new();
+    for page in pages {
+        let lines: Vec<TextLine> = cluster_lines(&page.chars)
+            .into_iter()
+            .filter(|l| !hf.is_header_footer(l, page.height))
+            .collect();
+        all_lines.extend(lines.iter().cloned());
+        page_lines.push(lines);
+    }
+    let base_size = detect_base_font_size(&all_lines);
+
+    let mut chapters: Vec<Chapter> = Vec::new();
+    let fallback = if fallback_title.trim().is_empty() {
+        "正文"
+    } else {
+        fallback_title.trim()
+    };
+
+    for (page_idx, page) in pages.iter().enumerate() {
+        let lines = &page_lines[page_idx];
+        // Split lines into runs of body text and headings while keeping Y.
+        // Each item carries its top Y for interleaving with images.
+        enum Item {
+            Paragraph(Paragraph, f32),
+            Heading(u8, String, f32),
+            /// Index into `page.images`.
+            Image(usize),
+        }
+        let mut items: Vec<Item> = Vec::new();
+        let mut body_run: Vec<TextLine> = Vec::new();
+
+        let flush_run = |run: &mut Vec<TextLine>, items: &mut Vec<Item>| {
+            if run.is_empty() {
+                return;
+            }
+            for p in merge_lines_to_paragraphs(run) {
+                let y = p.y;
+                items.push(Item::Paragraph(p, y));
+            }
+            run.clear();
+        };
+
+        for line in lines {
+            if let Some(level) = heading_level(line, base_size) {
+                flush_run(&mut body_run, &mut items);
+                items.push(Item::Heading(level, line.text.clone(), line.y0));
+            } else {
+                body_run.push(line.clone());
+            }
+        }
+        flush_run(&mut body_run, &mut items);
+
+        for (img_idx, img) in page.images.iter().enumerate() {
+            let in_page = img.y >= -1.0 && img.y <= page.height + 1.0;
+            if in_page {
+                items.push(Item::Image(img_idx));
+            }
+        }
+
+        items.sort_by(|a, b| {
+            let ya = match a {
+                Item::Paragraph(_, y) => *y,
+                Item::Heading(_, _, y) => *y,
+                Item::Image(idx) => page.images[*idx].y,
+            };
+            let yb = match b {
+                Item::Paragraph(_, y) => *y,
+                Item::Heading(_, _, y) => *y,
+                Item::Image(idx) => page.images[*idx].y,
+            };
+            ya.partial_cmp(&yb).unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        for item in items {
+            match item {
+                Item::Heading(level, text, _) => {
+                    chapters.push(Chapter {
+                        title: text.clone(),
+                        level,
+                        blocks: vec![ContentBlock::Heading { level, text }],
+                    });
+                }
+                Item::Paragraph(p, _) => {
+                    if chapters.is_empty() {
+                        chapters.push(Chapter {
+                            title: fallback.to_string(),
+                            level: 1,
+                            blocks: Vec::new(),
+                        });
+                    }
+                    let chapter = chapters.last_mut().unwrap();
+                    chapter.blocks.push(ContentBlock::Paragraph {
+                        text: p.text,
+                        indent: p.indent,
+                    });
+                }
+                Item::Image(idx) => {
+                    if chapters.is_empty() {
+                        chapters.push(Chapter {
+                            title: fallback.to_string(),
+                            level: 1,
+                            blocks: Vec::new(),
+                        });
+                    }
+                    let chapter = chapters.last_mut().unwrap();
+                    chapter.blocks.push(ContentBlock::Image {
+                        asset_id: page.images[idx].asset_id.clone(),
+                        caption: None,
+                    });
+                }
+            }
+        }
+    }
+
+    if chapters.is_empty() {
+        chapters.push(Chapter {
+            title: fallback.to_string(),
+            level: 1,
+            blocks: Vec::new(),
+        });
+    }
+    chapters
+}
+
+/// Collect all image assets from extracted pages (deduplicated by asset id).
+pub fn collect_assets(pages: &[TextPage]) -> Vec<ImageAsset> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for page in pages {
+        for img in &page.images {
+            if seen.insert(img.asset_id.clone()) {
+                out.push(ImageAsset {
+                    id: img.asset_id.clone(),
+                    file_name: img.file_name.clone(),
+                    data: img.data.clone(),
+                    media_type: img.media_type.clone(),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Extract vector pages from a document (helper used by the pipeline).
+pub fn extract_document_pages<'a>(
+    doc: &'a PdfDocument<'a>,
+    page_count: usize,
+) -> Result<Vec<TextPage>> {
+    let mut pages = Vec::with_capacity(page_count);
+    for i in 0..page_count {
+        let page = doc
+            .pages()
+            .get(i as i32)
+            .map_err(|e| PipelineError::PdfOpen(format!("读取第 {} 页失败: {e}", i + 1)))?;
+        pages.push(extract_text_page(doc, &page, i)?);
+    }
+    Ok(pages)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build synthetic chars for a line of text starting at (x, y).
+    fn line_chars(text: &str, x: f32, y: f32, font_size: f32) -> Vec<TextChar> {
+        let mut out = Vec::new();
+        let mut cx = x;
+        for ch in text.chars() {
+            let w = if ch.is_ascii() { font_size * 0.5 } else { font_size };
+            out.push(TextChar {
+                text: ch,
+                x0: cx,
+                y0: y,
+                x1: cx + w,
+                y1: y + font_size,
+                font_size,
+            });
+            cx += w;
+        }
+        out
+    }
+
+    fn make_page(width: f32, height: f32, lines: &[(&str, f32, f32, f32)]) -> TextPage {
+        let mut chars = Vec::new();
+        for (text, x, y, fs) in lines {
+            chars.extend(line_chars(text, *x, *y, *fs));
+        }
+        TextPage {
+            page_index: 0,
+            width,
+            height,
+            chars,
+            images: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn merged_wrapped_chinese_lines_form_one_paragraph() {
+        let page = make_page(
+            600.0,
+            800.0,
+            &[
+                ("这是一个被PDF强行折断的", 50.0, 100.0, 12.0),
+                ("中文句子应该无缝合并。", 50.0, 120.0, 12.0),
+            ],
+        );
+        let lines = cluster_lines(&page.chars);
+        assert_eq!(lines.len(), 2);
+        let paras = merge_lines_to_paragraphs(&lines);
+        assert_eq!(paras.len(), 1, "{paras:?}");
+        assert_eq!(paras[0].text, "这是一个被PDF强行折断的中文句子应该无缝合并。");
+    }
+
+    #[test]
+    fn english_wrapped_lines_get_space_and_dehyphenate() {
+        let a = join_wrapped_text("This is a long", "sentence.");
+        assert_eq!(a, "This is a long sentence.");
+        let b = join_wrapped_text("inter-", "national");
+        assert_eq!(b, "international");
+    }
+
+    #[test]
+    fn large_gap_splits_paragraph() {
+        let page = make_page(
+            600.0,
+            800.0,
+            &[
+                ("第一段第一行。", 50.0, 100.0, 12.0),
+                ("第一段第二行。", 50.0, 120.0, 12.0),
+                ("第二段内容，间距明显更大。", 50.0, 160.0, 12.0),
+            ],
+        );
+        let lines = cluster_lines(&page.chars);
+        let paras = merge_lines_to_paragraphs(&lines);
+        assert_eq!(paras.len(), 2, "{paras:?}");
+        assert_eq!(paras[0].text, "第一段第一行。第一段第二行。");
+        assert_eq!(paras[1].text, "第二段内容，间距明显更大。");
+    }
+
+    #[test]
+    fn sentence_punct_plus_indent_splits_paragraph() {
+        let page = make_page(
+            600.0,
+            800.0,
+            &[
+                ("第一段结束。", 50.0, 100.0, 12.0),
+                ("缩进的新段落开始。", 74.0, 120.0, 12.0),
+            ],
+        );
+        let lines = cluster_lines(&page.chars);
+        let paras = merge_lines_to_paragraphs(&lines);
+        assert_eq!(paras.len(), 2, "{paras:?}");
+        assert!(paras[1].indent);
+    }
+
+    #[test]
+    fn headers_and_footers_are_detected_and_removed() {
+        let mut pages = Vec::new();
+        for i in 0..5 {
+            let page = make_page(
+                600.0,
+                800.0,
+                &[
+                    ("我的书名", 250.0, 20.0, 10.0),
+                    ("正文内容各不相同的一段文字。", 50.0, 200.0, 12.0),
+                    (&format!("第 {} 页", i + 1), 280.0, 760.0, 10.0),
+                ],
+            );
+            pages.push(page);
+        }
+        let page_refs: Vec<&TextPage> = pages.iter().collect();
+        let hf = detect_header_footer_templates(&page_refs, 20);
+        assert!(hf.templates().contains(&normalize_header_footer_text("我的书名")));
+        assert!(hf.templates().contains(&normalize_header_footer_text("第 1 页")));
+
+        let chapters = extract_chapters(&pages, "测试书");
+        assert_eq!(chapters.len(), 1);
+        // Only body paragraphs remain, no header / footer text.
+        let texts: Vec<String> = chapters
+            .iter()
+            .flat_map(|c| c.blocks.iter())
+            .filter_map(|b| match b {
+                ContentBlock::Paragraph { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().all(|t| !t.contains("我的书名") && !t.contains("页")));
+        assert!(texts.iter().all(|t| t.contains("正文内容")));
+    }
+
+    #[test]
+    fn headings_split_chapters_with_levels() {
+        let mut page = make_page(
+            600.0,
+            800.0,
+            &[
+                ("第一章 总览", 50.0, 50.0, 24.0),
+                ("这是第一章的正文内容，字号为基准大小。", 50.0, 100.0, 12.0),
+                ("1.1 小节标题", 50.0, 150.0, 17.0),
+                ("小节正文内容，同样使用基准字号。", 50.0, 190.0, 12.0),
+            ],
+        );
+        page.page_index = 0;
+        let chapters = extract_chapters(&[page], "书名");
+        assert_eq!(chapters.len(), 2, "{chapters:#?}");
+        assert_eq!(chapters[0].title, "第一章 总览");
+        assert_eq!(chapters[0].level, 1);
+        assert_eq!(chapters[1].title, "1.1 小节标题");
+        assert_eq!(chapters[1].level, 2); // 17/12 = 1.42 -> level 2
+
+        // Verify blocks: heading + paragraph in each chapter.
+        assert!(matches!(chapters[0].blocks[0], ContentBlock::Heading { level: 1, .. }));
+        assert!(matches!(chapters[0].blocks[1], ContentBlock::Paragraph { .. }));
+    }
+
+    #[test]
+    fn images_are_inserted_between_paragraphs_by_y() {
+        let mut page = make_page(
+            600.0,
+            800.0,
+            &[
+                ("图片上方的正文段落。", 50.0, 100.0, 12.0),
+                ("图片下方的正文段落。", 50.0, 300.0, 12.0),
+            ],
+        );
+        page.images.push(PageImage {
+            asset_id: "img-p0-1".into(),
+            file_name: "img-p0-1.png".into(),
+            media_type: "image/png".into(),
+            data: vec![1, 2, 3],
+            x: 100.0,
+            y: 150.0,
+            width: 200.0,
+            height: 100.0,
+        });
+        let chapters = extract_chapters(&[page.clone()], "书名");
+        let blocks = &chapters[0].blocks;
+        assert_eq!(blocks.len(), 3, "{blocks:#?}");
+        assert!(matches!(blocks[0], ContentBlock::Paragraph { .. }));
+        assert!(matches!(blocks[1], ContentBlock::Image { ref asset_id, .. } if asset_id == "img-p0-1"));
+        assert!(matches!(blocks[2], ContentBlock::Paragraph { .. }));
+
+        let assets = collect_assets(&[page]);
+        assert_eq!(assets.len(), 1);
+        assert_eq!(assets[0].data, vec![1, 2, 3]);
+    }
+}

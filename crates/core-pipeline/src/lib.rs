@@ -7,3 +7,4 @@ pub mod classifier;
 pub mod error;
 pub mod model;
 pub mod pdf_loader;
+pub mod text_extract;
