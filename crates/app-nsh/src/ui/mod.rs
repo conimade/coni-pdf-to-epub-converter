@@ -86,6 +86,7 @@ pub fn route_colors(route: &core_pipeline::model::PageRoute) -> (Rgba, Rgba) {
     match route {
         PageRoute::VectorText => (colors::ACCENT_SOFT, colors::ACCENT),
         PageRoute::OcrScan { .. } => (colors::WARN_SOFT, colors::WARN),
+        PageRoute::ImagePage => (colors::SUCCESS_SOFT, colors::SUCCESS),
         PageRoute::Blank => (colors::TRACK, colors::MUTED),
     }
 }

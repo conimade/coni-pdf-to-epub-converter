@@ -5,19 +5,18 @@
 //! streamed through a `crossbeam-channel` as [`PipelineEvent`] values, and a
 //! cooperative [`CancellationToken`] stops a run between pages.
 
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crossbeam_channel::Sender;
-use image::ImageFormat;
 use pdfium_render::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::classifier::PageClassifier;
 use crate::epub_writer::EpubWriter;
 use crate::error::{PipelineError, Result};
+use crate::image_encode::compress_rgba_for_epub;
 use crate::model::{
     BookDocument, BookMetadata, Chapter, ContentBlock, ConversionConfig, ImageAsset, OcrOutputMode,
     PageRoute, ScanReason,
@@ -33,6 +32,9 @@ pub const STAGE_CONVERT: &str = "转换中";
 pub const STAGE_OCR: &str = "OCR 识别中";
 pub const STAGE_PACK: &str = "打包中";
 pub const STAGE_DONE: &str = "已完成";
+
+/// Rasterization DPI for image-only pages (covers, title pages, illustrations).
+const IMAGE_PAGE_DPI: u32 = 150;
 
 /// Events emitted by the conversion pipeline.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -441,13 +443,13 @@ impl ConversionPipeline {
                                 }
                                 OcrOutputMode::OriginalImageWithHiddenText => {
                                     let asset_id = format!("ocr-page-{i}");
-                                    match encode_page_png(&page, dpi) {
+                                    match encode_page_jpeg(&page, dpi) {
                                         Ok(data) => {
                                             assets.push(ImageAsset {
                                                 id: asset_id.clone(),
-                                                file_name: format!("{asset_id}.png"),
+                                                file_name: format!("{asset_id}.jpg"),
                                                 data,
-                                                media_type: "image/png".to_string(),
+                                                media_type: "image/jpeg".to_string(),
                                             });
                                             chapters.push(Chapter {
                                                 title: format!("第 {} 页（OCR）", i + 1),
@@ -484,6 +486,39 @@ impl ConversionPipeline {
                             warnings.push(msg.clone());
                             chapters.push(Chapter {
                                 title: format!("第 {} 页（OCR）", i + 1),
+                                level: 1,
+                                blocks: vec![ContentBlock::Paragraph {
+                                    text: format!("【{msg}】"),
+                                    indent: false,
+                                }],
+                            });
+                        }
+                    }
+                }
+                PageRoute::ImagePage => {
+                    // Keep document order: flush any preceding vector run.
+                    flush_vector(&mut pending_vector, &mut chapters, &mut assets);
+                    let page = loader.page(&doc, i)?;
+                    let asset_id = format!("page-image-{i}");
+                    match encode_page_jpeg(&page, IMAGE_PAGE_DPI) {
+                        Ok(data) => {
+                            assets.push(ImageAsset {
+                                id: asset_id.clone(),
+                                file_name: format!("{asset_id}.jpg"),
+                                data,
+                                media_type: "image/jpeg".to_string(),
+                            });
+                            chapters.push(Chapter {
+                                title: format!("第 {} 页", i + 1),
+                                level: 1,
+                                blocks: vec![ContentBlock::PageImage { asset_id }],
+                            });
+                        }
+                        Err(e) => {
+                            let msg = format!("第 {} 页图片渲染失败: {e}", i + 1);
+                            warnings.push(msg.clone());
+                            chapters.push(Chapter {
+                                title: format!("第 {} 页", i + 1),
                                 level: 1,
                                 blocks: vec![ContentBlock::Paragraph {
                                     text: format!("【{msg}】"),
@@ -556,13 +591,10 @@ impl ConversionPipeline {
     }
 }
 
-fn encode_page_png(page: &PdfPage, dpi: u32) -> Result<Vec<u8>> {
+/// Render a page image for EPUB embedding, JPEG-compressed via mozjpeg-rs.
+fn encode_page_jpeg(page: &PdfPage, dpi: u32) -> Result<Vec<u8>> {
     let rgba = pdf_loader::render_page_image(page, dpi)?;
-    let mut cursor = Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgba8(rgba)
-        .write_to(&mut cursor, ImageFormat::Png)
-        .map_err(|e| PipelineError::Epub(format!("无法编码页面 PNG: {e}")))?;
-    Ok(cursor.into_inner())
+    compress_rgba_for_epub(&rgba)
 }
 
 /// Convenience helper to convert a single PDF on the calling thread.
@@ -591,6 +623,7 @@ pub fn forced_ocr_route() -> PageRoute {
 mod tests {
     use super::*;
     use crate::ocr_engine::OcrTextBox;
+    use std::io::Cursor;
     use std::sync::atomic::AtomicUsize;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -605,7 +638,26 @@ mod tests {
     /// Each element is either `Some(text_lines)` for a vector text page or
     /// `None` for a blank page.
     fn build_test_pdf(pages: &[Option<&[&str]>]) -> Vec<u8> {
-        let page_count = pages.len();
+        let streams: Vec<String> = pages
+            .iter()
+            .map(|page| match page {
+                Some(lines) => {
+                    let mut s = String::from("BT\n/F1 12 Tf\n14 TL\n72 720 Td\n");
+                    for line in *lines {
+                        s.push_str(&format!("({}) Tj\nT*\n", pdf_escape(line)));
+                    }
+                    s.push_str("ET\n");
+                    s
+                }
+                None => String::new(),
+            })
+            .collect();
+        build_test_pdf_streams(&streams)
+    }
+
+    /// Build a PDF where each page uses the supplied raw content stream.
+    fn build_test_pdf_streams(streams: &[String]) -> Vec<u8> {
+        let page_count = streams.len();
         let first_page_obj = 4usize;
         // Object numbering: 1 catalog, 2 pages, 3 font, then page/content pairs.
         let mut objects: Vec<String> = Vec::new();
@@ -623,24 +675,13 @@ mod tests {
                 .to_string(),
         );
 
-        for (i, page) in pages.iter().enumerate() {
+        for (i, stream) in streams.iter().enumerate() {
             let page_obj = first_page_obj + i * 2;
             let content_obj = page_obj + 1;
             objects.push(format!(
                 "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>",
                 content_obj
             ));
-            let stream = match page {
-                Some(lines) => {
-                    let mut s = String::from("BT\n/F1 12 Tf\n14 TL\n72 720 Td\n");
-                    for line in *lines {
-                        s.push_str(&format!("({}) Tj\nT*\n", pdf_escape(line)));
-                    }
-                    s.push_str("ET\n");
-                    s
-                }
-                None => String::new(),
-            };
             objects.push(format!(
                 "<< /Length {} >>\nstream\n{}endstream",
                 stream.len(),
@@ -940,13 +981,13 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         let entries = read_epub_entries(&outcome.output_path);
         let names: Vec<&str> = entries.iter().map(|(n, _)| n.as_str()).collect();
-        assert!(names.iter().any(|n| n.starts_with("OEBPS/images/") && n.ends_with(".png")), "{names:?}");
-        // PNG magic bytes in embedded asset.
-        let (_, png) = entries
+        assert!(names.iter().any(|n| n.starts_with("OEBPS/images/") && n.ends_with(".jpg")), "{names:?}");
+        // JPEG magic bytes in embedded asset (mozjpeg-rs compression).
+        let (_, jpg) = entries
             .iter()
             .find(|(n, _)| n.starts_with("OEBPS/images/"))
             .unwrap();
-        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&jpg[..3], &[0xFF, 0xD8, 0xFF]);
         let chapters = chapter_xhtml_texts(&outcome.output_path);
         assert_eq!(chapters.len(), 2);
         assert!(chapters[0].contains("ocr-fallback-page"));
@@ -1072,6 +1113,64 @@ mod tests {
         let events = drain_events(&rx);
         let (_, warnings) = event_task_completed(&events).expect("completed");
         assert_eq!(warnings.len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn cover_and_title_pages_without_text_are_embedded_as_images() {
+        let dir = temp_dir("cover");
+        let cover = "0.1 0.4 0.7 rg\n72 72 468 648 re f\n".to_string();
+        let title = "0.2 0.2 0.2 rg\n200 500 212 40 re f\n".to_string();
+        let blank = String::new();
+        let body =
+            "BT\n/F1 12 Tf\n14 TL\n72 720 Td\n(Body text after the cover.) Tj\nT*\nET\n".to_string();
+        let pdf = dir.join("cover.pdf");
+        std::fs::write(&pdf, build_test_pdf_streams(&[cover, title, blank, body])).unwrap();
+        let out_dir = dir.join("out");
+        let mut config = ConversionConfig::default();
+        config.output_dir = Some(out_dir.to_string_lossy().into_owned());
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut pipeline = ConversionPipeline::new(config, tx, CancellationToken::new());
+        let outcome = pipeline.run_task("task-cover", &pdf).unwrap();
+
+        assert_eq!(
+            outcome.page_routes,
+            vec![
+                PageRoute::ImagePage,
+                PageRoute::ImagePage,
+                PageRoute::Blank,
+                PageRoute::VectorText
+            ]
+        );
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+
+        let entries = read_epub_entries(&outcome.output_path);
+        let image_names: Vec<&str> = entries
+            .iter()
+            .filter(|(n, _)| n.starts_with("OEBPS/images/"))
+            .map(|(n, _)| n.as_str())
+            .collect();
+        assert_eq!(image_names.len(), 2, "{image_names:?}");
+        for (name, data) in &entries {
+            if name.starts_with("OEBPS/images/") {
+                assert!(name.ends_with(".jpg"), "{name}");
+                assert_eq!(&data[..3], &[0xFF, 0xD8, 0xFF], "{name}");
+                assert_eq!(&data[data.len() - 2..], &[0xFF, 0xD9], "{name}");
+            }
+        }
+        let chapters = chapter_xhtml_texts(&outcome.output_path);
+        assert_eq!(chapters.len(), 3, "two image pages + one text chapter");
+        assert!(chapters[0].contains("class=\"page-image\""), "{}", chapters[0]);
+        assert!(chapters[0].contains("page-image-body"), "{}", chapters[0]);
+        assert!(!chapters[0].contains("chapter-title"), "{}", chapters[0]);
+        assert!(chapters[1].contains("class=\"page-image\""), "{}", chapters[1]);
+        assert!(chapters[2].contains("Body text after the cover."), "{}", chapters[2]);
+
+        let events = drain_events(&rx);
+        let routes = classified_routes(&events);
+        assert_eq!(routes[0].1, PageRoute::ImagePage);
+        assert_eq!(routes[1].1, PageRoute::ImagePage);
+        assert_eq!(routes[2].1, PageRoute::Blank);
         std::fs::remove_dir_all(&dir).ok();
     }
 

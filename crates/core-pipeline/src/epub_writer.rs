@@ -365,6 +365,7 @@ fn derive_identifier(title: &str, chapters: &[Chapter]) -> String {
                 ContentBlock::Heading { text, .. } => hasher.update(text.as_bytes()),
                 ContentBlock::Paragraph { text, .. } => hasher.update(text.as_bytes()),
                 ContentBlock::Image { asset_id, .. } => hasher.update(asset_id.as_bytes()),
+                ContentBlock::PageImage { asset_id } => hasher.update(asset_id.as_bytes()),
                 ContentBlock::OcrFallbackPage {
                     asset_id,
                     hidden_text,
@@ -410,8 +411,27 @@ fn render_chapter_xhtml(
 
     let mut body = String::new();
     let mut skipped_duplicate_heading = false;
+    // A chapter made up solely of full-page images (cover / title page /
+    // illustration) is rendered without a visible chapter title heading.
+    let image_only = !chapter.blocks.is_empty()
+        && chapter
+            .blocks
+            .iter()
+            .all(|b| matches!(b, ContentBlock::PageImage { .. }));
     for (i, block) in chapter.blocks.iter().enumerate() {
         match block {
+            ContentBlock::PageImage { asset_id } => {
+                let Some(asset) = assets.iter().find(|a| &a.id == asset_id) else {
+                    continue;
+                };
+                let src = format!("../{}", asset.href);
+                body.push_str("<div class=\"page-image\">\n");
+                body.push_str(&format!(
+                    "<img src=\"{}\" alt=\"页面图片\"/>\n",
+                    escape_xml(&src)
+                ));
+                body.push_str("</div>\n");
+            }
             ContentBlock::Heading { level, text } => {
                 // The chapter's leading heading duplicates the chapter title
                 // rendered immediately below; avoid showing it twice.
@@ -476,6 +496,20 @@ fn render_chapter_xhtml(
         }
     }
 
+    let body_tag = if image_only {
+        "<body class=\"page-image-body\">"
+    } else {
+        "<body>"
+    };
+    let heading = if image_only {
+        String::new()
+    } else {
+        format!(
+            "<h{hl} class=\"chapter-title\">{title}</h{hl}>\n",
+            hl = chapter.level.clamp(1, 6),
+            title = escape_xml(&chapter_title),
+        )
+    };
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <!DOCTYPE html>
@@ -485,16 +519,16 @@ fn render_chapter_xhtml(
 <title>{title}</title>
 <link rel="stylesheet" type="text/css" href="../styles/style.css"/>
 </head>
-<body>
+{body_tag}
 <section class="chapter" epub:type="chapter">
-<h{hl} class="chapter-title">{title}</h{hl}>
-{body}</section>
+{heading}{body}</section>
 </body>
 </html>
 "#,
         lang = lang,
         title = escape_xml(&chapter_title),
-        hl = chapter.level.clamp(1, 6),
+        body_tag = body_tag,
+        heading = heading,
         body = body,
     )
 }

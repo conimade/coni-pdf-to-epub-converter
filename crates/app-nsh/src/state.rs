@@ -142,6 +142,7 @@ pub fn route_label(route: &PageRoute) -> &'static str {
     match route {
         PageRoute::VectorText => "[文本解码]",
         PageRoute::OcrScan { .. } => "[OCR识别]",
+        PageRoute::ImagePage => "[图片页]",
         PageRoute::Blank => "[空白页]",
     }
 }
@@ -155,6 +156,7 @@ pub fn route_detail(route: &PageRoute) -> String {
             ScanReason::VectorOutlinedPath => "文字转曲路径，转 OCR".to_string(),
             ScanReason::UserForced => "用户手动指定 OCR".to_string(),
         },
+        PageRoute::ImagePage => "图片页，原样嵌入 EPUB".to_string(),
         PageRoute::Blank => "空白页，不生成内容".to_string(),
     }
     .to_string()
@@ -679,6 +681,8 @@ mod tests {
             "[OCR识别]"
         );
         assert!(route_detail(&PageRoute::Blank).contains("空白"));
+        assert_eq!(route_label(&PageRoute::ImagePage), "[图片页]");
+        assert!(route_detail(&PageRoute::ImagePage).contains("嵌入"));
     }
 
     #[test]

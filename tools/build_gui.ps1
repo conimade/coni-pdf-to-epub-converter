@@ -1272,7 +1272,7 @@ function Invoke-BuildJob {
         $cargoExe = Get-CargoExe
         if (-not $cargoExe) { throw '未找到 cargo.exe，请先安装 Rust 工具链。' }
         $filePath = $cargoExe
-        $argLine = 'build --release -p app-nsh'
+        $argLine = 'build --release -p app-nsh -j 8'
     } else {
         $gradlew = Get-AndroidGradleWrapper
         if (-not $gradlew) {

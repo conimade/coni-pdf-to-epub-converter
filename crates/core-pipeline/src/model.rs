@@ -9,6 +9,9 @@ pub enum PageRoute {
     VectorText,
     /// Offline OCR channel with a reason.
     OcrScan { reason: ScanReason },
+    /// Image-only page (cover, title page, full-page illustration): render
+    /// the page as-is and embed it directly into the EPUB.
+    ImagePage,
     /// Blank page, skip content generation.
     Blank,
 }
@@ -103,6 +106,9 @@ pub enum ContentBlock {
     Heading { level: u8, text: String },
     Paragraph { text: String, indent: bool },
     Image { asset_id: String, caption: Option<String> },
+    /// Full-page image (cover / title page / illustration page) embedded
+    /// as-is without any surrounding text.
+    PageImage { asset_id: String },
     /// Original page image with hidden OCR text (comparison mode).
     OcrFallbackPage { asset_id: String, hidden_text: String },
 }

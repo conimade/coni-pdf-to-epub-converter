@@ -42,9 +42,29 @@ figure {
   page-break-inside: avoid;
 }
 
-figure img, .ocr-fallback-page img {
+figure img, .ocr-fallback-page img, .page-image img {
   max-width: 100%;
   height: auto;
+}
+
+/* Full-page image chapters (cover, title page, illustration). */
+body.page-image-body {
+  padding: 0;
+}
+
+.page-image {
+  margin: 0;
+  padding: 0;
+  text-align: center;
+  page-break-inside: avoid;
+}
+
+.page-image img {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  height: auto;
+  margin: 0 auto;
 }
 
 figcaption {

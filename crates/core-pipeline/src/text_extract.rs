@@ -6,12 +6,12 @@
 //! can be unit-tested with synthetic character boxes.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Cursor;
 
 use pdfium_render::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{PipelineError, Result};
+use crate::image_encode::compress_image_for_epub;
 use crate::model::{Chapter, ContentBlock, ImageAsset};
 
 /// A single character with its top-down bounding box in PDF points.
@@ -476,7 +476,7 @@ pub fn heading_level(line: &TextLine, base_size: f32) -> Option<u8> {
 }
 
 /// Convert a live Pdfium page into a [`TextPage`] (chars + non-fullscreen
-/// inline images encoded as PNG).
+/// inline images compressed to JPEG for EPUB embedding).
 pub fn extract_text_page(
     doc: &PdfDocument<'_>,
     page: &PdfPage,
@@ -547,19 +547,16 @@ pub fn extract_text_page(
             Ok(i) => i,
             Err(_) => continue,
         };
-        let mut cursor = Cursor::new(Vec::new());
-        if dyn_img
-            .write_to(&mut cursor, image::ImageFormat::Png)
-            .is_err()
-        {
-            continue;
-        }
+        let data = match compress_image_for_epub(&dyn_img) {
+            Ok(data) => data,
+            Err(_) => continue,
+        };
         let asset_id = format!("img-p{}-{}", page_index, images.len() + 1);
         images.push(PageImage {
             asset_id: asset_id.clone(),
-            file_name: format!("{asset_id}.png"),
-            media_type: "image/png".to_string(),
-            data: cursor.into_inner(),
+            file_name: format!("{asset_id}.jpg"),
+            media_type: "image/jpeg".to_string(),
+            data,
             x: left,
             y: page_h - top_pdf,
             width: w,

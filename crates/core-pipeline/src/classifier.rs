@@ -4,8 +4,9 @@
 //! 1. Garbled Unicode ratio > 15% (and > 10 chars) → [`ScanReason::BrokenUnicode`]
 //! 2. Valid chars < 20 and image coverage > 50% → [`ScanReason::LowTextHighImage`]
 //! 3. Valid chars == 0 and path objects > 500 → [`ScanReason::VectorOutlinedPath`]
-//! 4. Zero valid chars and no large image → [`PageRoute::Blank`]
-//! 5. Otherwise → [`PageRoute::VectorText`]
+//! 4. Zero valid chars but visible rendered content → [`PageRoute::ImagePage`]
+//! 5. Zero valid chars and blank rendering → [`PageRoute::Blank`]
+//! 6. Otherwise → [`PageRoute::VectorText`]
 
 use pdfium_render::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,13 @@ pub const GARBLED_RATIO_THRESHOLD: f32 = 0.15;
 pub const LOW_TEXT_CHAR_THRESHOLD: usize = 20;
 pub const HIGH_IMAGE_RATIO_THRESHOLD: f32 = 0.50;
 pub const OUTLINED_PATH_THRESHOLD: usize = 500;
+/// Minimum fraction of non-white pixels in the rendered page for a zero-text
+/// page to be treated as an image page instead of a blank page.
+pub const NON_BLANK_INK_THRESHOLD: f32 = 0.002;
+/// Thumbnail max size used for the blank-page ink probe.
+const INK_PROBE_MAX_SIZE: i32 = 128;
+/// RGB channel threshold below which a pixel counts as ink (non-white).
+const INK_PIXEL_THRESHOLD: u8 = 245;
 
 /// Measured page features consumed by the heuristic rules.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -32,6 +40,10 @@ pub struct PageFeatures {
     pub path_count: usize,
     /// Number of image objects on the page.
     pub image_count: usize,
+    /// Fraction of non-white pixels in a small rendered thumbnail. Only
+    /// computed for pages without extractable text (used to distinguish
+    /// truly blank pages from image/vector-only cover pages).
+    pub ink_ratio: f32,
 }
 
 /// Stateless classifier facade.
@@ -88,12 +100,21 @@ impl PageClassifier {
         }
 
         let image_ratio = (union_area(&rects) / (page_w as f64 * page_h as f64)) as f32;
+        // Only probe rendered pixels for pages with no extractable text: this
+        // is the only case where blank vs. image-only can be confused (e.g.
+        // cover/title pages whose bitmap lives inside a Form XObject).
+        let ink_ratio = if valid_chars == 0 {
+            measure_ink_ratio(page).unwrap_or(0.0)
+        } else {
+            0.0
+        };
         PageFeatures {
             valid_chars,
             garbled_chars,
             image_ratio,
             path_count,
             image_count,
+            ink_ratio,
         }
     }
 
@@ -129,12 +150,18 @@ impl PageClassifier {
             };
         }
 
-        // Rule 4: blank page.
-        if f.valid_chars == 0 && f.image_ratio <= HIGH_IMAGE_RATIO_THRESHOLD {
+        // Rule 4: zero-text page with visible rendered content (cover, title
+        // page, full-page illustration) -> embed as an image page.
+        if f.valid_chars == 0 && f.ink_ratio >= NON_BLANK_INK_THRESHOLD {
+            return PageRoute::ImagePage;
+        }
+
+        // Rule 5: blank page (no text and blank rendering).
+        if f.valid_chars == 0 {
             return PageRoute::Blank;
         }
 
-        // Rule 5: default vector text.
+        // Rule 6: default vector text.
         PageRoute::VectorText
     }
 
@@ -161,6 +188,31 @@ impl PageClassifier {
 fn is_garbled(c: char) -> bool {
     let u = c as u32;
     u == 0xFFFD || (0xE000..=0xF8FF).contains(&u)
+}
+
+/// Fraction of non-white pixels in a small rendered thumbnail of the page.
+/// Returns `Err` if pdfium cannot render the page.
+fn measure_ink_ratio(page: &PdfPage) -> std::result::Result<f32, ()> {
+    let config = PdfRenderConfig::new().thumbnail(INK_PROBE_MAX_SIZE);
+    let bitmap = page.render_with_config(&config).map_err(|_| ())?;
+    let w = bitmap.width();
+    let h = bitmap.height();
+    if w <= 0 || h <= 0 {
+        return Err(());
+    }
+    let rgba = bitmap.as_rgba_bytes();
+    let pixels = (w as usize).saturating_mul(h as usize);
+    if pixels == 0 || rgba.len() < pixels * 4 {
+        return Err(());
+    }
+    let mut ink = 0usize;
+    for px in rgba.chunks_exact(4).take(pixels) {
+        // Treat fully transparent pixels as blank; otherwise compare on white.
+        if px[3] > 0 && (px[0] < INK_PIXEL_THRESHOLD || px[1] < INK_PIXEL_THRESHOLD || px[2] < INK_PIXEL_THRESHOLD) {
+            ink += 1;
+        }
+    }
+    Ok(ink as f32 / pixels as f32)
 }
 
 /// Exact union area of axis-aligned rectangles via sweep line over X.
@@ -231,7 +283,27 @@ mod tests {
             image_ratio: img,
             path_count: paths,
             image_count: if img > 0.0 { 1 } else { 0 },
+            ink_ratio: 0.0,
         }
+    }
+
+    fn with_ink(mut f: PageFeatures, ink: f32) -> PageFeatures {
+        f.ink_ratio = ink;
+        f
+    }
+
+    #[test]
+    fn zero_text_page_with_visible_content_routes_to_image_page() {
+        // Cover / title page: no extractable text, small image coverage,
+        // but rendered pixels are non-white -> embed as image page.
+        let f = with_ink(feat(0, 0, 0.0, 0), 0.3);
+        assert_eq!(PageClassifier::classify_features(&f), PageRoute::ImagePage);
+        // Below ink threshold stays blank.
+        let f = with_ink(feat(0, 0, 0.0, 0), NON_BLANK_INK_THRESHOLD * 0.5);
+        assert_eq!(PageClassifier::classify_features(&f), PageRoute::Blank);
+        // Text pages never become image pages even with ink.
+        let f = with_ink(feat(30, 0, 0.1, 3), 0.5);
+        assert_eq!(PageClassifier::classify_features(&f), PageRoute::VectorText);
     }
 
     #[test]
@@ -309,6 +381,14 @@ mod tests {
     #[test]
     fn resolve_route_priority() {
         let auto = PageRoute::VectorText;
+        assert_eq!(
+            PageClassifier::resolve_route(PageRoute::ImagePage, ConversionMode::Auto, None),
+            PageRoute::ImagePage
+        );
+        assert_eq!(
+            PageClassifier::resolve_route(PageRoute::ImagePage, ConversionMode::ForceText, None),
+            PageRoute::VectorText
+        );
         assert_eq!(
             PageClassifier::resolve_route(auto.clone(), ConversionMode::ForceOcr, None),
             PageRoute::OcrScan {

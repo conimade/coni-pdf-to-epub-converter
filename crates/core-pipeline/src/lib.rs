@@ -6,6 +6,7 @@
 pub mod classifier;
 pub mod epub_writer;
 pub mod error;
+pub mod image_encode;
 pub mod model;
 pub mod model_mgr;
 pub mod ocr_engine;
