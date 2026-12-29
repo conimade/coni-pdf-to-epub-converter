@@ -3,5 +3,7 @@
 //! This crate is fully decoupled from the GUI so it can be unit-tested and
 //! driven from CLI tools or benchmarks.
 
+pub mod classifier;
 pub mod error;
 pub mod model;
+pub mod pdf_loader;

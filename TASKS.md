@@ -22,11 +22,11 @@
 
 ## 阶段二：PDF 加载与单页自动判别器
 
-- [ ] **T03: 封装 `pdfium-render` 安全加载器 (`core-pipeline/src/pdf_loader.rs`)**
+- [x] **T03: 封装 `pdfium-render` 安全加载器 (`core-pipeline/src/pdf_loader.rs`)**
   - **目标**：实现动态加载 `pdfium.dll`（优先查找可执行文件同级目录与 `assets/` 目录），支持打开 PDF、获取总页数、提取内置书签（Outlines）及生成单页缩略图（RGBA -> PNG bytes）。
   - **验收标准**：编写单元测试验证不存在文件、损坏文件与动态库缺失时的错误处理，不发生未捕获 Panic。
 
-- [ ] **T04: 实现单页类型自动判别器 (`core-pipeline/src/classifier.rs`)**
+- [x] **T04: 实现单页类型自动判别器 (`core-pipeline/src/classifier.rs`)**
   - **目标**：实现 `PageClassifier::classify_page(&PdfPage) -> PageRoute`，完整覆盖：
     1. 有效字符数 `< 20` 且图像覆盖率 `> 50%` -> `OcrScan(LowTextHighImage)`
     2. 替换字符/私用区乱码率 `> 15%` -> `OcrScan(BrokenUnicode)`
