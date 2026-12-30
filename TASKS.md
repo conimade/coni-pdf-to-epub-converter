@@ -1,83 +1,76 @@
-  
-# TASKS.md — coni-pdf-to-epub-converter 原子化开发任务清单
+# coni-pdf-to-epub-converter V1.1 实施任务清单 (TASKS)
 
-> **执行规则（AI Coding Agent 必读）**：
-> 1. **单任务闭环**：每次仅认领一个状态为 `[ ]` 的任务，完成后必须通过 `cargo check` / `cargo test` 验证，更新状态为 `[x]` 后再进入下一个任务。
-> 2. **数据安全红线**：任何测试或运行逻辑严禁修改或删除源 PDF 文件；所有测试临时文件必须生成在系统 `std::env::temp_dir()` 下并在测试结束时清理。
-> 3. **Windows 兼容性**：确保路径处理兼容 Windows 反斜杠与长路径，外部二进制（`pdfium.dll`）加载失败时需返回清晰的中文错误提示而非直接 Panic。
+执行前 先读 docs/v1.1下的文档
+
+> **执行规范**：按 Phase 顺序逐个任务闭环推进；每个任务完成后需通过 `cargo test` 单元测试及样本 PDF 回归验证，再进入下一任务。
 
 ---
 
-## 阶段一：工程骨架与基础类型定义
+## Phase 1：基础数据结构与提取层适配
 
-- [x] **T01: 初始化 Cargo Workspace 与目录骨架**
-  - **目标**：创建根 `Cargo.toml`（配置 `crates/core-pipeline` 与 `crates/app-nsh`）、`docs/PRD.md`、`docs/TECH_SPEC.md` 及基础 `.gitignore`。
-  - **验收标准**：`cargo metadata --format-version 1` 正常输出两个 member crate，无依赖冲突。
+- [ ] **T-101：创建 `layout-ir` 核心数据模型与坐标归一化工具**
+  - **目标**：在 `crates/` 下新建或扩展 `layout-ir` 模块，定义 `NormRect`、`TextSpan`、`ImageRegion`、`PageIR`、`PhysicalLine` 和 `SemanticBlock`。
+  - **细节**：实现基于页面宽高的绝对坐标 -> 归一化 `[0.0, 1.0]` 转换函数及边界裁剪（Clamp）校验，编写几何交并比（IoU）与投影辅助方法。
+  - **验收**：单元测试覆盖不同页面尺寸（A4、Letter、自定义宽高）的坐标归一化精度误差 `< 1e-5`。
 
-- [x] **T02: 定义核心错误类型与 Semantic IR 数据模型 (`core-pipeline/src/error.rs`, `model.rs`)**
-  - **目标**：使用 `thiserror` 定义 `PipelineError`（覆盖 Pdfium 加载失败、加密 PDF、OCR 模型缺失、IO 异常）；定义 `ConversionConfig`、`PageRoute`、`BookDocument`、`Chapter`、`ContentBlock` 结构体。
-  - **验收标准**：`cargo test -p core-pipeline` 编译通过，所有公共结构体实现 `Debug, Clone, Serialize, Deserialize`。
+- [ ] **T-102：改造 Pdfium 提取器输出 `PageIR`**
+  - **目标**：修改矢量提取逻辑，在提取字符/文本段的同时保留字号（`font_size`）、字重（`is_bold`）、字体名称（推断 `is_monospace`）及精确包围盒。
+  - **细节**：提取页面内嵌入图片对象的 `NormRect`，生成 `ImageRegion` 占位并记录图片提取索引。
+  - **验收**：运行 `--dump-layout-ir` 可导出包含完整坐标与字体元数据的 JSON。
 
----
-
-## 阶段二：PDF 加载与单页自动判别器
-
-- [x] **T03: 封装 `pdfium-render` 安全加载器 (`core-pipeline/src/pdf_loader.rs`)**
-  - **目标**：实现动态加载 `pdfium.dll`（优先查找可执行文件同级目录与 `assets/` 目录），支持打开 PDF、获取总页数、提取内置书签（Outlines）及生成单页缩略图（RGBA -> PNG bytes）。
-  - **验收标准**：编写单元测试验证不存在文件、损坏文件与动态库缺失时的错误处理，不发生未捕获 Panic。
-
-- [x] **T04: 实现单页类型自动判别器 (`core-pipeline/src/classifier.rs`)**
-  - **目标**：实现 `PageClassifier::classify_page(&PdfPage) -> PageRoute`，完整覆盖：
-    1. 有效字符数 `< 20` 且图像覆盖率 `> 50%` -> `OcrScan(LowTextHighImage)`
-    2. 替换字符/私用区乱码率 `> 15%` -> `OcrScan(BrokenUnicode)`
-    3. 路径对象 `> 500` 且字符数为 `0` -> `OcrScan(VectorOutlinedPath)`
-    4. 其余有效文本页 -> `VectorText`
-  - **验收标准**：针对模拟构造的 4 类页面边界条件编写单元测试并全部通过。
+- [ ] **T-103：改造 PaddleOCR 输出适配器并增加行高聚类**
+  - **目标**：将 OCR 检测框与识别文本映射为 `TextSpan`，对单页/全书 OCR 框高度执行简单聚类以平滑识别框抖动。
+  - **细节**：实现图片区域过滤，防止已标记为插图的区域被重复 OCR 识别。
+  - **验收**：扫描版测试样本可正常生成 `PageIR`，无坐标越界 panic。
 
 ---
 
-## 阶段三：双通道核心转换引擎
+## Phase 2：核心版面重构算法管线
 
-- [x] **T05: 实现标准矢量文本提取与段落合并 (`core-pipeline/src/text_extract.rs`)**
-  - **目标**：提取页面字符与边界框（BBox），实现基于 Y 轴容差的物理行聚类，以及基于行距突变与首行缩进的逻辑段落合并。
-  - **验收标准**：单元测试验证断行中文句子能够无缝合并为完整段落，且独立段落不会被错误粘连。
+- [ ] **T-201：实现页眉/页脚统计与正则过滤器 (`HeaderFooterFilter`)**
+  - **目标**：自动识别并剔除全书重复页眉、页脚与各种格式的页码。
+  - **细节**：实现顶部/底部阈值（`0.08` / `0.92`）扫描、数字归一化正则匹配及跨页出现频次统计（阈值 ≥ 30%）。
+  - **验收**：构造 10 页含页眉书名与不同格式页码的测试用例，剔除率 100%，正文首尾无误删。
 
-- [x] **T06: 实现页眉页脚过滤、字号目录推断与内嵌插图提取 (`core-pipeline/src/text_extract.rs`)**
-  - **目标**：统计前 20 页顶/底部重复文本并过滤页眉页脚；按基准字号 1.25 倍以上识别 `Heading` 拆分章节；提取页面内非全屏位图并按 Y 坐标插入 `ContentBlock::Image`。
-  - **验收标准**：单元测试验证带页码页眉与多级标题的文档能正确输出干净的 `Vec<Chapter>`。
+- [ ] **T-202：实现递归 XY-Cut 分栏与阅读顺序排序器 (`XyCutSorter`)**
+  - **目标**：解决双栏、多栏及“通栏标题 + 双栏正文”混排的阅读顺序错乱问题。
+  - **细节**：实现水平/垂直投影直方图、Y 轴大空白切分、X 轴中心区域 Gutter 检测及栏内按 `y0` 排序与同行 `x0` 合并。
+  - **验收**：双栏学术论文测试样本输出文本严格遵循“左栏从上到下 -> 右栏从上到下”。
 
-- [x] **T07: 实现 OCR 模型管理器 (`core-pipeline/src/model_mgr.rs`)**
-  - **目标**：管理 PP-OCR 检测模型（`det.onnx`）、方向分类模型（`cls.onnx`）、识别模型（`rec.onnx`）及字典文件（`keys.txt`）在 `%LOCALAPPDATA%` 的存储状态检查、SHA-256 校验与异步下载进度回调。
-  - **验收标准**：单元测试验证缺失模型检测、损坏文件哈希校验失败拦截逻辑。
+- [ ] **T-203：实现全书字体基准分析器 (`TypographyProfiler`)**
+  - **目标**：统计全书正文字号众数，动态计算 `H1`、`H2`、`H3` 字号判定阈值。
+  - **验收**：对字号分布不均（含大量脚注、表格小字）的样本仍能准确锁定正文主字号。
 
-- [x] **T08: 实现离线 PaddleOCR 推理与双栏阅读序重组 (`core-pipeline/src/ocr_engine.rs`)**
-  - **目标**：基于 `ort`（启用 DirectML 优先 + CPU 回退）封装 DBNet 检测、方向旋转纠偏与文字识别；实现双栏检测与从上到下、从左到右的阅读顺序重排，支持“纯流式”与“原图对照”双输出模式。
-  - **验收标准**：使用生成的测试文字图片验证端到端 OCR 识别返回非空正确文本及边界框排序。
+- [ ] **T-204：实现几何规则段落合并与跨页拼接 (`ParagraphMerger`)**
+  - **目标**：消除硬换行，合并自然段，支持英文连字符断词还原与跨页段落衔接。
+  - **细节**：实现行距阈值、首行缩进检测、行尾右边界/终止符检测、中英文空格拼接规则及跨页状态机。
+  - **验收**：英文断词（`inter-\nnational`）准确合并为 `international`；中文空两格新段不被错误合并。
 
----
-
-## 阶段四：EPUB 3.0 规范打包与混合管线串联
-
-- [x] **T09: 实现 EPUB 3.0 规范构建器与原子落盘 (`core-pipeline/src/epub_writer.rs`)**
-  - **目标**：将 `BookDocument` 序列化为标准 EPUB 3.0 ZIP 包（严格保证 `mimetype` 首文件无压缩存储，生成 `META-INF/container.xml`、`content.opf`、`toc.ncx`、`nav.xhtml`、样式表与章节 XHTML）；写入目标路径时先写 `.tmp` 再原子重命名，重名自动追加序号。
-  - **验收标准**：单元测试生成 EPUB 文件并校验 ZIP 条目结构、XML 合法性及重名防覆盖逻辑。
-
-- [x] **T10: 串联逐页混合路由转换流水线 (`core-pipeline/src/pipeline.rs`)**
-  - **目标**：整合 `PdfiumLoader` -> `PageClassifier` -> `TextExtractor` / `OcrEngine` -> `EpubWriter`，通过 `crossbeam-channel` 发送逐页进度与检测结果事件，支持取消令牌（CancellationToken）与单页手动模式覆写。
-  - **验收标准**：集成测试验证混合路由调度逻辑与中途取消任务的即时响应。
+- [ ] **T-205：实现语义块映射（标题、代码块、插图绑定）**
+  - **目标**：将聚合后的文本块与图像区域转化为 `DocumentAST`（`Heading`、`Paragraph`、`CodeBlock`、`Image`）。
+  - **细节**：识别等宽字体或代码符号高密度缩进块为 `CodeBlock`，保留内部空格缩进。
+  - **验收**：技术书籍样本中的 Rust/Python 代码片段转换后缩进完整保留。
 
 ---
 
-## 阶段五：Windows NSH 桌面端 GUI 实现
+## Phase 3：EPUB 语义化构建与 CLI 集成
 
-- [x] **T11: 搭建 NSH 应用程序主窗口与线程通信桥 (`app-nsh/src/main.rs`, `state.rs`)**
-  - **目标**：配置 `build.rs`（Windows High-DPI 清单与图标），初始化 NSH 原生窗口，建立 UI 线程与后台 `core-pipeline` 线程池的双向消息循环。
-  - **验收标准**：`cargo build -p app-nsh` 编译通过，启动后弹出原生 Windows 窗口且关闭无残留进程。
+- [ ] **T-301：升级 EPUB 构建器支持语义分章与 TOC 生成**
+  - **目标**：根据 `DocumentAST` 中的 `Heading` 自动切分章节 XHTML 文件，生成标准 EPUB 3 `nav.xhtml` 目录与 `<figure>` 图片标签。
+  - **验收**：生成的 EPUB 通过 `epubcheck` 基础结构校验，阅读器目录跳转正常。
 
-- [x] **T12: 实现文件拖拽导入、顶部配置栏与批量队列视图 (`app-nsh/src/ui/toolbar.rs`, `queue.rs`)**
-  - **目标**：支持从资源管理器拖拽 `.pdf` 文件/文件夹加入队列；实现顶部全局模式切换（自动混合 / 强制文本 / 强制 OCR）、输出目录选择及每项任务的实时进度条与状态徽章。
-  - **验收标准**：界面交互流畅，批量添加文件后队列状态与进度条随事件实时刷新。
+- [ ] **T-302：注入默认阅读样式表 `style.css`**
+  - **目标**：编写并打包兼容主流阅读器的精排 CSS，美化段首缩进、行高、标题边距与代码块展示。
+  - **验收**：在至少两款 EPUB 阅读器中检查排版视觉效果，无文字溢出或缩进异常。
 
-- [x] **T13: 实现右侧单页预览、通道标签展示与单页覆写交互 (`app-nsh/src/ui/preview.rs`)**
-  - **目标**：展示选中 PDF 的页面缩略图列表及自动检测结果标签（`[文本解码]` / `[OCR识别]`），允许用户点击切换单页路由模式并重新触发转换；集成首次使用 OCR 时的模型一键下载弹窗。
-  - **验收标准**：全链路端到端跑通“拖拽 PDF -> 自动检测展示 -> 单页微调 -> 转换输出可正常阅读的 EPUB 文件”。
+- [ ] **T-303：扩展 CLI 参数 (`--layout-mode` & `--dump-layout-ir`) 并完善文档**
+  - **目标**：在主程序入口接入 `--layout-mode <auto|single|double|raw>` 与调试导出参数，更新 `README.md` 使用说明。
+  - **验收**：`--layout-mode raw` 保持与 V1.0 完全一致的输出；`auto` 模式下端到端转换流畅无报错。
+
+---
+
+## Phase 4：端到端测试与回归验证
+
+- [ ] **T-401：建立 V1.1 黄金样本测试集与自动化回归测试**
+  - **目标**：收集 4 类典型 PDF（单栏小说、双栏论文、带代码块技术书、纯扫描图文 PDF）纳入回归测试，验证转换耗时与排版输出质量。
+  - **验收**：300 页矢量 PDF 版面重构耗时 ≤ 1.5s，4 类样本无明显排版回归缺陷。
