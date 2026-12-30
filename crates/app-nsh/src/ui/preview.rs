@@ -8,7 +8,32 @@ use super::{colors, route_colors};
 use crate::app::UiState;
 use crate::state::{route_detail, route_label};
 
-fn page_row(
+/// A single virtualized row: reacts to state changes for this page only.
+fn page_row(state: Signal<UiState>, page_idx: usize) -> AnyElement {
+    dynamic(move || {
+        state.with(|s| {
+            let Some(page) = s
+                .preview
+                .inspection
+                .as_ref()
+                .and_then(|i| i.pages.get(page_idx))
+            else {
+                return view().into_element();
+            };
+            let thumb = s.preview.thumbs.get(page_idx).and_then(|t| t.as_ref());
+            render_page_row(
+                state,
+                page_idx,
+                &page.effective_route,
+                &page.auto_route,
+                thumb,
+            )
+            .into_element()
+        })
+    })
+}
+
+fn render_page_row(
     state: Signal<UiState>,
     page_idx: usize,
     route: &core_pipeline::model::PageRoute,
@@ -197,27 +222,20 @@ pub fn build(state: Signal<UiState>, s: &UiState) -> View {
             )
             .into_element()
     } else if let Some(inspection) = &s.preview.inspection {
-        let rows: Vec<View> = inspection
-            .pages
-            .iter()
-            .enumerate()
-            .map(|(i, page)| {
-                let thumb = s.preview.thumbs.get(i).and_then(|t| t.as_ref());
-                page_row(
-                    state,
-                    i,
-                    &page.effective_route,
-                    &page.auto_route,
-                    thumb,
-                )
-            })
-            .collect();
-        scroll()
+        let page_count = inspection.pages.len();
+        let task_id = s.preview.task_id.clone();
+        list(page_count, move |at| page_row(state, at.index()))
             .w_full()
             .flex_1()
-            .p(px(8.0))
-            .gap(px(8.0))
-            .children(rows)
+            .content_padding(px(8.0))
+            .row_gap(px(8.0))
+            .estimated_item_size(px(150.0))
+            .on_viewable_items_change(move |items: &ViewableItems| {
+                if let Some((first, last)) = items.viewable {
+                    let task_id = task_id.clone();
+                    state.with(|s| s.request_thumbnails(&task_id, first, last));
+                }
+            })
             .into_element()
     } else {
         view()

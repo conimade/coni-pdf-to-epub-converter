@@ -141,6 +141,7 @@ impl UiState {
             task_id: id.clone(),
             inspection: None,
             thumbs: Vec::new(),
+            requested: Arc::new(std::sync::Mutex::new(Default::default())),
             error: None,
         };
         let waker = self.waker.clone();
@@ -153,10 +154,48 @@ impl UiState {
         });
     }
 
-    fn spawn_thumbnail_worker(&self, task_id: String, path: PathBuf, page_count: usize) {
+    /// Lazily render thumbnails only for the page range that is currently
+    /// visible in the preview viewport. Requests are de-duplicated per page.
+    /// Takes `&self` so it can be called from a scroll callback without
+    /// triggering a reactive state update.
+    pub fn request_thumbnails(&self, task_id: &str, first: usize, last: usize) {
+        if self.preview.task_id != task_id {
+            return;
+        }
+        let total = self.preview.thumbs.len();
+        if total == 0 || first >= total {
+            return;
+        }
+        let last = last.min(total - 1);
+        let Some(path) = self
+            .queue
+            .iter()
+            .find(|q| q.id == task_id)
+            .map(|q| q.path.clone())
+        else {
+            return;
+        };
+        let mut missing = Vec::new();
+        {
+            let mut requested = match self.preview.requested.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            for page_index in first..=last {
+                if self.preview.thumbs[page_index].is_none()
+                    && requested.insert(page_index)
+                {
+                    missing.push(page_index);
+                }
+            }
+        }
+        if missing.is_empty() {
+            return;
+        }
         let waker = self.waker.clone();
+        let task_id = task_id.to_string();
         thread::spawn(move || {
-            for page_index in 0..page_count {
+            for page_index in missing {
                 let result = render_page_thumbnail(&path, page_index, 220)
                     .map_err(|e| e.to_string())
                     .and_then(|png| crate::state::decode_png_to_thumb(&png));
@@ -218,11 +257,10 @@ impl UiState {
                     Ok(inspection) => {
                         let page_count = inspection.page_count;
                         self.preview.thumbs = vec![None; page_count];
-                        self.preview.inspection = Some(inspection);
-                        if let Some(item) = self.queue.iter().find(|q| q.id == task_id) {
-                            let path = item.path.clone();
-                            self.spawn_thumbnail_worker(task_id, path, page_count);
+                        if let Ok(mut requested) = self.preview.requested.lock() {
+                            requested.clear();
                         }
+                        self.preview.inspection = Some(inspection);
                     }
                     Err(e) => {
                         self.preview.error = Some(e.clone());

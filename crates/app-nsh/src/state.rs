@@ -278,6 +278,10 @@ pub struct PreviewState {
     pub task_id: String,
     pub inspection: Option<DocumentInspection>,
     pub thumbs: Vec<Option<Thumb>>,
+    /// Page indices whose thumbnail has already been requested (lazy,
+    /// viewport-driven generation). Interior-mutable so requesting a
+    /// thumbnail on scroll does not itself trigger a UI re-render.
+    pub requested: Arc<std::sync::Mutex<HashSet<usize>>>,
     pub error: Option<String>,
 }
 
