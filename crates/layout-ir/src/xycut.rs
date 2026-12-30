@@ -194,11 +194,29 @@ fn row_overlap(a: &NormRect, b: &NormRect) -> bool {
     a.y_overlap(b) / min_h > LINE_Y_OVERLAP
 }
 
+fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3000..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFF00..=0xFFEF
+            | 0x20000..=0x2FA1F
+    )
+}
+
 fn join_fragments(prev: &str, next: &str) -> String {
     let last = prev.chars().last();
     let first = next.chars().next();
     match (last, first) {
-        (Some(l), Some(f)) if l.is_ascii_alphanumeric() && f.is_ascii_alphanumeric() => {
+        (Some(l), Some(f))
+            if !is_cjk_char(l)
+                && !is_cjk_char(f)
+                && !matches!(f, ',' | '.' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '%')
+                && !matches!(l, '(' | '[' | '{' | '-' | '/') =>
+        {
             format!("{prev} {next}")
         }
         _ => format!("{prev}{next}"),
@@ -727,6 +745,43 @@ mod tests {
             lines,
             vec!["Line A Row A right", "Line B", "Line C"]
         );
+    }
+
+    #[test]
+    fn centered_single_column_page_is_not_split_into_columns() {
+        // Centered short lines alternate around the midpoint, but the
+        // full-width body lines crossing the center in the middle of the page
+        // prove this is one column, not a two-column layout.
+        let spans = vec![
+            sp("Press Operating Committee", 0.34, 0.10, 0.66, 0.125),
+            sp("Chair", 0.44, 0.15, 0.56, 0.17),
+            sp("Linda Shafer", 0.38, 0.18, 0.62, 0.20),
+            sp("James Conrad", 0.36, 0.22, 0.64, 0.24),
+            sp("IEEE Computer Society Publications", 0.28, 0.30, 0.72, 0.325),
+            sp("The world-renowned IEEE Computer Society publishes, promotes, and distributes a wide variety of", 0.20, 0.35, 0.80, 0.37),
+            sp("authoritative computer science and engineering texts. These books are available from most retail", 0.20, 0.38, 0.80, 0.40),
+        ];
+        let sorted = sort_page(&page_with(spans), LayoutMode::Auto);
+        let texts: Vec<&str> = sorted.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts[0], "Press Operating Committee");
+        assert_eq!(texts[3], "James Conrad");
+        assert_eq!(texts[4], "IEEE Computer Society Publications");
+        // The centered header block must stay one column (horizontal band
+        // splits are fine, a vertical gutter split is not).
+        assert!(
+            sorted[..4].iter().all(|l| l.column_id == sorted[0].column_id),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn fragments_on_same_row_keep_space_after_punctuation() {
+        let spans = vec![
+            sp("receive a 15%", 0.20, 0.30, 0.62, 0.32),
+            sp("discount", 0.63, 0.30, 0.70, 0.32),
+        ];
+        let lines = page_text_lines(&page_with(spans), LayoutMode::Auto);
+        assert_eq!(lines, vec!["receive a 15% discount"]);
     }
 
     #[test]

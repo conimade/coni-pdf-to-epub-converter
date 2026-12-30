@@ -77,11 +77,39 @@ pub fn join_paragraph_text(prev: &str, next: &str) -> String {
         out.push_str(next);
         return out;
     }
-    if last.is_ascii_alphanumeric() && first.is_ascii_alphanumeric() {
+    if needs_space_between(last, first) {
         format!("{prev} {next}")
     } else {
         format!("{prev}{next}")
     }
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3000..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFF00..=0xFFEF
+            | 0x20000..=0x2FA1F
+    )
+}
+
+/// Decide whether a wrapped-line boundary between two non-CJK tokens needs a
+/// space. Punctuation stays attached to its token.
+fn needs_space_between(last: char, first: char) -> bool {
+    if is_cjk(last) || is_cjk(first) {
+        return false;
+    }
+    if matches!(first, ',' | '.' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '%') {
+        return false;
+    }
+    if matches!(last, '(' | '[' | '{' | '-' | '/') {
+        return false;
+    }
+    true
 }
 
 /// Normalize common PDF typesetting artifacts in prose:
@@ -414,6 +442,12 @@ mod tests {
         assert_eq!(join_paragraph_text("中文续行", "无缝拼接。"), "中文续行无缝拼接。");
         assert_eq!(join_paragraph_text("数字", "123"), "数字123");
         assert_eq!(join_paragraph_text("word", "中文"), "word中文");
+        assert_eq!(
+            join_paragraph_text("receive a 15%", "discount on these titles"),
+            "receive a 15% discount on these titles"
+        );
+        assert_eq!(join_paragraph_text("hello,", "world"), "hello, world");
+        assert_eq!(join_paragraph_text("plugin", "."), "plugin.");
     }
 
     #[test]

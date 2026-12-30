@@ -261,33 +261,47 @@ fn make_text_line(mut group: Vec<&TextChar>) -> TextLine {
     let mut mono_count = 0usize;
     let mut font_name = String::new();
     let mut prev_x1 = f32::NEG_INFINITY;
+    let mut prev_char: Option<char> = None;
+    let mut last_was_space = true;
     for ch in &group {
-        // Ligature glyphs in some PDFs produce an extra space whose bbox
-        // overlaps the ligature glyph (`fi` + overlapping space). Drop such
-        // phantom spaces, which would otherwise split words ("fi nish").
-        if ch.text.is_whitespace()
-            && ch.width() > 0.0
-            && ch.x0 < prev_x1 - ch.width() * 0.5
-        {
+        if ch.text.is_whitespace() {
+            // Ligature glyphs in some PDFs produce an extra space whose bbox
+            // overlaps the ligature glyph (`fi` + overlapping space). Drop
+            // such phantom spaces, which would otherwise split words.
+            if ch.width() > 0.0 && ch.x0 < prev_x1 && ch.x1 <= prev_x1 + 0.5 {
+                continue;
+            }
+            if !last_was_space {
+                text.push(' ');
+                last_was_space = true;
+            }
             continue;
         }
-        text.push(ch.text);
-        if !ch.text.is_whitespace() {
-            prev_x1 = prev_x1.max(ch.x1);
+        // Some fonts (notably italics in embedded PDF subsets) emit word
+        // spaces with a degenerate zero-size bbox that is discarded during
+        // clustering. Recover those word boundaries from the horizontal gap.
+        if !last_was_space && prev_x1.is_finite() {
+            let threshold = (ch.font_size.max(1.0) * 0.12).max(0.5);
+            let ascii_pair = prev_char.map(|c| c.is_ascii()).unwrap_or(false) && ch.text.is_ascii();
+            if ascii_pair && ch.x0 - prev_x1 > threshold {
+                text.push(' ');
+            }
         }
+        text.push(ch.text);
+        prev_x1 = prev_x1.max(ch.x1);
+        prev_char = Some(ch.text);
+        last_was_space = false;
         max_fs = max_fs.max(ch.font_size);
-        if !ch.text.is_whitespace() {
-            sum_fs += ch.font_size;
-            count += 1;
-            if ch.is_bold {
-                bold_count += 1;
-            }
-            if ch.is_monospace {
-                mono_count += 1;
-            }
-            if font_name.is_empty() && !ch.font_name.is_empty() {
-                font_name = ch.font_name.clone();
-            }
+        sum_fs += ch.font_size;
+        count += 1;
+        if ch.is_bold {
+            bold_count += 1;
+        }
+        if ch.is_monospace {
+            mono_count += 1;
+        }
+        if font_name.is_empty() && !ch.font_name.is_empty() {
+            font_name = ch.font_name.clone();
         }
     }
     let x0 = group.iter().map(|c| c.x0).fold(f32::INFINITY, f32::min);
@@ -412,6 +426,35 @@ fn lower_median(mut values: Vec<f32>) -> f32 {
     values[(values.len() - 1) / 2]
 }
 
+fn is_cjk(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3000..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFF00..=0xFFEF
+            | 0x20000..=0x2FA1F
+    )
+}
+
+fn needs_space_between(last: char, first: char) -> bool {
+    if is_cjk(last) || is_cjk(first) {
+        return false;
+    }
+    // Punctuation should hug the preceding/following token rather than get a
+    // spurious space (e.g. "%" + "discount" is a word boundary, but
+    // "word" + "." is not).
+    if matches!(first, ',' | '.' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '%') {
+        return false;
+    }
+    if matches!(last, '(' | '[' | '{' | '-' | '/') {
+        return false;
+    }
+    true
+}
+
 fn ends_with_sentence_punct(s: &str) -> bool {
     s.chars()
         .rev()
@@ -439,9 +482,7 @@ pub fn join_wrapped_text(prev: &str, next: &str) -> String {
         s.push_str(next);
         return s;
     }
-    if (last.is_ascii_alphanumeric() || last == ',' || last == '.')
-        && (first.is_ascii_alphanumeric())
-    {
+    if needs_space_between(last, first) {
         format!("{prev} {next}")
     } else {
         format!("{prev}{next}")
@@ -1078,6 +1119,62 @@ mod tests {
         assert_eq!(a, "This is a long sentence.");
         let b = join_wrapped_text("inter-", "national");
         assert_eq!(b, "international");
+        let c = join_wrapped_text("receive a 15%", "discount on these titles");
+        assert_eq!(c, "receive a 15% discount on these titles");
+        let d = join_wrapped_text("中文句子", "继续没有空格。");
+        assert_eq!(d, "中文句子继续没有空格。");
+    }
+
+    #[test]
+    fn missing_space_glyphs_between_italic_words_are_recovered() {
+        // Some embedded italic subsets emit no space glyph; the visual gap
+        // between words must still produce a single space, not glue the words.
+        let mut chars = Vec::new();
+        let mut x = 100.0f32;
+        for word in ["former", "Director,", "Software", "Quality", "Institute"] {
+            for ch in word.chars() {
+                let w = if ch.is_ascii() { 4.0 } else { 8.0 };
+                chars.push(TextChar {
+                    text: ch,
+                    x0: x,
+                    y0: 200.0,
+                    x1: x + w,
+                    y1: 208.0,
+                    font_size: 8.0,
+                    is_bold: false,
+                    is_monospace: false,
+                    font_name: "TimesTen-Italic".into(),
+                });
+                x += w;
+            }
+            x += 2.5; // word space without a space glyph
+        }
+        let lines = cluster_lines(&chars);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "former Director, Software Quality Institute");
+    }
+
+    #[test]
+    fn centered_single_column_page_keeps_line_order() {
+        // Narrow centered lines on both sides of the page midpoint must not be
+        // mistaken for two columns when a full-width paragraph crosses them.
+        let page = make_page(
+            600.0,
+            800.0,
+            &[
+                ("Press Operating Committee", 180.0, 80.0, 11.0),
+                ("Chair", 280.0, 110.0, 10.0),
+                ("Linda Shafer", 250.0, 130.0, 8.0),
+                ("James Conrad, Associate Professor UNC Charlotte", 150.0, 170.0, 8.0),
+                ("IEEE Computer Society Publications", 140.0, 220.0, 11.0),
+                ("The world-renowned IEEE Computer Society publishes, promotes, and distributes a wide variety of", 70.0, 250.0, 8.0),
+                ("authoritative computer science and engineering texts. These books are available from most retail", 70.0, 265.0, 8.0),
+            ],
+        );
+        let lines = cluster_lines(&page.chars);
+        let text: Vec<char> = lines.iter().map(|l| l.text.chars().next().unwrap()).collect();
+        assert_eq!(text.first(), Some(&'P'));
+        assert_eq!(lines.last().unwrap().text, "authoritative computer science and engineering texts. These books are available from most retail");
     }
 
     #[test]
