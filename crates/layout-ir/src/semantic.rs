@@ -120,6 +120,113 @@ pub fn has_authoritative_bookmarks(bookmarks: &[BookmarkEntry], page_count: usiz
     valid_bookmarks(bookmarks, page_count).len() >= 3
 }
 
+/// Whether `text` is only an isolated chapter/part number such as `10`,
+/// `IV`, `Chapter 3`, `Part 2` or `第 3 章`.
+fn is_pure_chapter_number(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let chars: Vec<char> = t.chars().collect();
+    // Pure Arabic numerals: 1..=3 digits.
+    if (1..=3).contains(&chars.len()) && chars.iter().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    // Pure uppercase Roman numerals: ^[IVXLC]+$.
+    if chars
+        .iter()
+        .all(|c| matches!(c, 'I' | 'V' | 'X' | 'L' | 'C'))
+    {
+        return true;
+    }
+    // `Chapter 10` / `Part 2` (case-insensitive prefix, optional spaces).
+    let lower = t.to_ascii_lowercase();
+    for prefix in ["chapter", "part"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let rest = rest.trim_start();
+            if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    // `第 10 章` / `第10`.
+    if let Some(rest) = t.strip_prefix('第') {
+        let rest = rest.trim_start();
+        let digits_end = rest
+            .char_indices()
+            .find(|(_, c)| !c.is_ascii_digit())
+            .map(|(i, _)| i)
+            .unwrap_or(rest.len());
+        if digits_end > 0 {
+            let tail = rest[digits_end..].trim();
+            if tail.is_empty() || tail == "章" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Merge an isolated chapter-number bookmark with the following same-page
+/// title bookmark.
+fn merge_bookmark_entries(bookmarks: &[BookmarkEntry]) -> Vec<BookmarkEntry> {
+    let mut out: Vec<BookmarkEntry> = Vec::with_capacity(bookmarks.len());
+    for bm in bookmarks {
+        if let Some(prev) = out.last_mut() {
+            if prev.page_index == bm.page_index
+                && is_pure_chapter_number(&prev.title)
+                && !bm.title.trim().is_empty()
+                && !is_pure_chapter_number(&bm.title)
+            {
+                prev.title = format!("{} {}", prev.title.trim(), bm.title.trim());
+                prev.level = prev.level.min(bm.level);
+                continue;
+            }
+        }
+        out.push(bm.clone());
+    }
+    out
+}
+
+/// Merge adjacent same-page headings where the first is only a chapter number
+/// (`10`) and the second is the real chapter title (`TCP TIMERS`).
+fn merge_adjacent_chapter_number_headings(blocks: &mut Vec<SemanticBlock>) {
+    let mut i = 0usize;
+    while i + 1 < blocks.len() {
+        let replacement = match (&blocks[i], &blocks[i + 1]) {
+            (
+                SemanticBlock::Heading {
+                    level: prev_level,
+                    text: prev_text,
+                    page_idx: prev_page,
+                },
+                SemanticBlock::Heading {
+                    level: curr_level,
+                    text: curr_text,
+                    page_idx: curr_page,
+                },
+            ) if prev_page == curr_page
+                && is_pure_chapter_number(prev_text)
+                && !curr_text.trim().is_empty()
+                && !is_pure_chapter_number(curr_text) =>
+            {
+                Some(SemanticBlock::Heading {
+                    level: (*prev_level).min(*curr_level),
+                    text: format!("{} {}", prev_text.trim(), curr_text.trim()),
+                    page_idx: *prev_page,
+                })
+            }
+            _ => None,
+        };
+        if let Some(heading) = replacement {
+            blocks[i] = heading;
+            blocks.remove(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+}
+
 /// Map merged blocks to semantic blocks. Images are interleaved per page by
 /// their vertical/column position, with bound captions attached.
 pub fn map_to_ast(
@@ -129,7 +236,8 @@ pub fn map_to_ast(
     page_images: &[Vec<(ImageRegion, Option<String>)>],
     bookmarks: &[BookmarkEntry],
 ) -> crate::ir::DocumentAST {
-    let authoritative = valid_bookmarks(bookmarks, pages.len());
+    let bookmark_entries = merge_bookmark_entries(bookmarks);
+    let authoritative = valid_bookmarks(&bookmark_entries, pages.len());
     let bookmark_mode = authoritative.len() >= 3;
     let mut blocks: Vec<SemanticBlock> = Vec::new();
     let mut emitted_pages: Vec<usize> = Vec::new();
@@ -292,10 +400,11 @@ pub fn map_to_ast(
     }
     // Preserve trailing profiler usage for API clarity.
     let _ = profiler;
+    merge_adjacent_chapter_number_headings(&mut blocks);
     crate::ir::DocumentAST {
         page_count: pages.len(),
         blocks,
-        bookmarks: bookmarks.to_vec(),
+        bookmarks: bookmark_entries,
     }
 }
 
@@ -1119,6 +1228,60 @@ mod tests {
             font_name: "Courier New".into(),
             source: ExtractSource::Vector,
         }
+    }
+
+    #[test]
+    fn t701_isolated_chapter_number_bookmark_merges_with_same_page_title() {
+        let bookmarks = vec![
+            BookmarkEntry {
+                title: "9 PREVIOUS".into(),
+                level: 1,
+                page_index: 441,
+            },
+            BookmarkEntry {
+                title: "10".into(),
+                level: 2,
+                page_index: 442,
+            },
+            BookmarkEntry {
+                title: "TCP TIMERS".into(),
+                level: 1,
+                page_index: 442,
+            },
+            BookmarkEntry {
+                title: "11 NEXT".into(),
+                level: 1,
+                page_index: 443,
+            },
+        ];
+        let merged = merge_bookmark_entries(&bookmarks);
+        assert_eq!(merged.len(), 3, "{merged:?}");
+        assert_eq!(merged[1].title, "10 TCP TIMERS");
+        assert_eq!(merged[1].page_index, 442);
+        assert_eq!(merged[1].level, 1);
+
+        // Also verify the block-level post-pass for inferred headings.
+        let mut blocks = vec![
+            SemanticBlock::Heading {
+                level: 2,
+                text: "10".into(),
+                page_idx: 442,
+            },
+            SemanticBlock::Heading {
+                level: 1,
+                text: "TCP TIMERS".into(),
+                page_idx: 442,
+            },
+        ];
+        merge_adjacent_chapter_number_headings(&mut blocks);
+        assert_eq!(
+            blocks,
+            vec![SemanticBlock::Heading {
+                level: 1,
+                text: "10 TCP TIMERS".into(),
+                page_idx: 442,
+            }]
+        );
     }
 
     #[test]
