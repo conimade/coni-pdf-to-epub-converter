@@ -181,10 +181,15 @@ impl UiState {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            for page_index in first..=last {
-                if self.preview.thumbs[page_index].is_none()
-                    && requested.insert(page_index)
-                {
+            for (page_index, thumb) in self
+                .preview
+                .thumbs
+                .iter()
+                .enumerate()
+                .take(last + 1)
+                .skip(first)
+            {
+                if thumb.is_none() && requested.insert(page_index) {
                     missing.push(page_index);
                 }
             }
@@ -237,11 +242,9 @@ impl UiState {
                         current_page,
                         total_pages,
                         stage,
-                    } => {
-                        if self.selected.as_deref() == Some(task_id.as_str()) {
-                            self.status_message =
-                                format!("{stage}  {current_page}/{total_pages} 页");
-                        }
+                    } if self.selected.as_deref() == Some(task_id.as_str()) => {
+                        self.status_message =
+                            format!("{stage}  {current_page}/{total_pages} 页");
                     }
                     _ => {}
                 }
@@ -347,7 +350,7 @@ impl UiState {
             ids = self.queue.iter().map(|q| q.id.clone()).collect();
         }
         let needs_ocr = self.settings.mode == core_pipeline::model::ConversionMode::ForceOcr
-            || self.preview.inspection.as_ref().map_or(false, |i| {
+            || self.preview.inspection.as_ref().is_some_and(|i| {
                 i.pages
                     .iter()
                     .any(|p| matches!(p.effective_route, PageRoute::OcrScan { .. }))
@@ -375,7 +378,7 @@ impl UiState {
         };
         let needs_ocr = self.settings.mode == core_pipeline::model::ConversionMode::ForceOcr
             || item.has_ocr_override()
-            || self.preview.inspection.as_ref().map_or(false, |i| {
+            || self.preview.inspection.as_ref().is_some_and(|i| {
                 i.pages
                     .iter()
                     .any(|p| matches!(p.effective_route, PageRoute::OcrScan { .. }))

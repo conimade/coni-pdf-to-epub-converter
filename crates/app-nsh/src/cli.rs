@@ -107,11 +107,12 @@ where
 
 /// Build a conversion config carrying the CLI layout options.
 pub fn build_config(options: &CliOptions) -> ConversionConfig {
-    let mut config = ConversionConfig::default();
-    config.layout_mode = options.layout_mode;
-    config.dump_layout_ir = options.dump_layout_ir.clone();
-    config.dump_debug_pages = options.dump_debug_pages.clone();
-    config
+    ConversionConfig {
+        layout_mode: options.layout_mode,
+        dump_layout_ir: options.dump_layout_ir.clone(),
+        dump_debug_pages: options.dump_debug_pages.clone(),
+        ..Default::default()
+    }
 }
 
 /// Run headless conversions for every PDF resolved from the CLI inputs.

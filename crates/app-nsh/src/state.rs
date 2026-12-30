@@ -234,12 +234,9 @@ pub fn decode_png_to_thumb(png: &[u8]) -> Result<Thumb, String> {
 pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
     let rest = if let Some(r) = uri.strip_prefix("file://") {
         // Strip an optional host: `file:///C:/...` or `file://localhost/C:/...`.
-        let r = r.strip_prefix("localhost").unwrap_or(r);
-        r
-    } else if let Some(r) = uri.strip_prefix("file:") {
-        r
+        r.strip_prefix("localhost").unwrap_or(r)
     } else {
-        return None;
+        uri.strip_prefix("file:")?
     };
     let raw = rest.as_bytes();
     let mut bytes = Vec::with_capacity(raw.len());
@@ -347,7 +344,7 @@ pub fn query_model_info(mgr: &ModelManager) -> ModelInfo {
 }
 
 /// Downloads progress info rendered in the modal dialog.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct DownloadState {
     pub active: bool,
     pub file_name: String,
@@ -356,20 +353,6 @@ pub struct DownloadState {
     pub downloaded_bytes: u64,
     pub total_bytes: Option<u64>,
     pub error: Option<String>,
-}
-
-impl Default for DownloadState {
-    fn default() -> Self {
-        Self {
-            active: false,
-            file_name: String::new(),
-            file_index: 0,
-            total_files: 0,
-            downloaded_bytes: 0,
-            total_bytes: None,
-            error: None,
-        }
-    }
 }
 
 impl DownloadState {

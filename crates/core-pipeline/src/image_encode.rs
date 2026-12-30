@@ -27,7 +27,9 @@ pub fn compress_rgba_for_epub(img: &RgbaImage) -> Result<Vec<u8>> {
     let (width, height) = img.dimensions();
     let pixels = width as usize * height as usize;
     let mut rgb = Vec::with_capacity(pixels * 3);
-    for px in img.as_raw().chunks_exact(4) {
+    let raw = img.as_raw();
+    for i in 0..pixels {
+        let px = &raw[i * 4..i * 4 + 4];
         let a = px[3] as u16;
         let inv = 255 - a;
         for ch in &px[..3] {

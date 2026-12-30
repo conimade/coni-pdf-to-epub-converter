@@ -14,7 +14,7 @@ use crossbeam_channel::Sender;
 use pdfium_render::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use layout_ir::{reconstruct_pages, DocumentAST, LayoutMode, PageIR};
+use layout_ir::{DocumentAST, LayoutMode, PageIR};
 
 use crate::classifier::PageClassifier;
 use crate::epub_writer::EpubWriter;
@@ -389,9 +389,8 @@ impl ConversionPipeline {
             pending.clear();
         };
 
-        for i in 0..total {
+        for (i, route) in routes.iter().cloned().enumerate() {
             self.check_cancel()?;
-            let route = routes[i].clone();
             let stage = if matches!(route, PageRoute::OcrScan { .. }) {
                 STAGE_OCR
             } else {
@@ -613,6 +612,7 @@ impl ConversionPipeline {
     /// semantic mapping) and then split into EPUB chapters. Image pages and
     /// OCR "original image with hidden text" pages keep their dedicated
     /// chapter rendering and preserve document order between layout runs.
+    #[allow(clippy::too_many_arguments)]
     fn run_layout_task(
         &mut self,
         task_id: &str,
@@ -630,6 +630,7 @@ impl ConversionPipeline {
 
         let mode = self.config.layout_mode;
         let title = title.to_string();
+        let bookmarks = crate::text_extract::extract_bookmarks(doc, total);
         let mut warnings: Vec<String> = Vec::new();
         let mut slots: Vec<Slot> = Vec::new();
         let mut all_pages: Vec<PageIR> = Vec::new();
@@ -648,9 +649,8 @@ impl ConversionPipeline {
             stage: STAGE_CONVERT.to_string(),
         });
 
-        for i in 0..total {
+        for (i, route) in routes.iter().cloned().enumerate() {
             self.check_cancel()?;
-            let route = routes[i].clone();
             let stage = if matches!(route, PageRoute::OcrScan { .. }) {
                 STAGE_OCR
             } else {
@@ -843,7 +843,7 @@ impl ConversionPipeline {
             if run.is_empty() {
                 return;
             }
-            let layout = reconstruct_pages(run, mode);
+            let layout = layout_ir::reconstruct_pages_with_bookmarks(run, mode, &bookmarks);
             run_asts.push(layout.ast.clone());
             let doc = ast_to_book_document(&layout.ast, &title, "zh-CN", assets.to_vec());
             chapters.extend(doc.chapters);
@@ -861,7 +861,8 @@ impl ConversionPipeline {
         }
         flush_run(&mut pending_run, &mut chapters, &mut run_asts, &body_assets);
 
-        let combined_ast = combine_asts(&run_asts, all_pages.len());
+        let mut combined_ast = combine_asts(&run_asts, all_pages.len());
+        combined_ast.bookmarks = bookmarks.clone();
         if let Some(dump_path) = self.config.dump_layout_ir.as_deref() {
             let trimmed = dump_path.trim();
             if !trimmed.is_empty() {
@@ -1196,8 +1197,10 @@ mod tests {
         assert_eq!(info.pages[2].auto_route, PageRoute::VectorText);
         assert!(matches!(info.pages[2].effective_route, PageRoute::OcrScan { .. }));
         // Effective route for page 0 respects global mode.
-        let mut force = ConversionConfig::default();
-        force.mode = crate::model::ConversionMode::ForceOcr;
+        let force = ConversionConfig {
+            mode: crate::model::ConversionMode::ForceOcr,
+            ..Default::default()
+        };
         let info2 = inspect_pdf(&pdf, &force).unwrap();
         assert!(matches!(info2.pages[0].effective_route, PageRoute::OcrScan { .. }));
         // Thumbnail rendering returns a PNG.
@@ -1220,11 +1223,13 @@ mod tests {
         let pdf = write_pdf(&dir, "mixed book.pdf", pages);
         let out_dir = dir.join("out");
 
-        let mut config = ConversionConfig::default();
-        config.output_dir = Some(out_dir.to_string_lossy().into_owned());
+        let mut config = ConversionConfig {
+            output_dir: Some(out_dir.to_string_lossy().into_owned()),
+            // This test pins the V1.0 chapter-per-run behaviour of raw mode.
+            layout_mode: LayoutMode::Raw,
+            ..Default::default()
+        };
         config.page_overrides.push((2, forced_ocr_route()));
-        // This test pins the V1.0 chapter-per-run behaviour of raw mode.
-        config.layout_mode = LayoutMode::Raw;
 
         let (tx, rx) = crossbeam_channel::unbounded();
         let token = CancellationToken::new();
@@ -1298,11 +1303,13 @@ mod tests {
         let pages: &[Option<&[&str]>] = &[None, None]; // both pages forced to OCR
         let pdf = write_pdf(&dir, "scan.pdf", pages);
         let out_dir = dir.join("out");
-        let mut config = ConversionConfig::default();
-        config.output_dir = Some(out_dir.to_string_lossy().into_owned());
-        config.mode = crate::model::ConversionMode::ForceOcr;
-        config.ocr_output_mode = OcrOutputMode::OriginalImageWithHiddenText;
-        config.ocr_dpi = 72;
+        let config = ConversionConfig {
+            output_dir: Some(out_dir.to_string_lossy().into_owned()),
+            mode: crate::model::ConversionMode::ForceOcr,
+            ocr_output_mode: OcrOutputMode::OriginalImageWithHiddenText,
+            ocr_dpi: 72,
+            ..Default::default()
+        };
 
         let (tx, _rx) = crossbeam_channel::unbounded();
         let calls = Arc::new(AtomicUsize::new(0));
@@ -1338,9 +1345,11 @@ mod tests {
         let pages: &[Option<&[&str]>] = &[Some(&["page"]), Some(&["page"]), Some(&["page"]), Some(&["page"])];
         let pdf = write_pdf(&dir, "cancel.pdf", pages);
         let out_dir = dir.join("out");
-        let mut config = ConversionConfig::default();
-        config.output_dir = Some(out_dir.to_string_lossy().into_owned());
-        config.mode = crate::model::ConversionMode::ForceOcr;
+        let config = ConversionConfig {
+            output_dir: Some(out_dir.to_string_lossy().into_owned()),
+            mode: crate::model::ConversionMode::ForceOcr,
+            ..Default::default()
+        };
 
         let (tx, rx) = crossbeam_channel::unbounded();
         let token = CancellationToken::new();
@@ -1400,10 +1409,12 @@ mod tests {
         let empty_models = dir.join("models");
         std::fs::create_dir_all(&empty_models).unwrap();
         let out_dir = dir.join("out");
-        let mut config = ConversionConfig::default();
-        config.output_dir = Some(out_dir.to_string_lossy().into_owned());
-        config.mode = crate::model::ConversionMode::ForceOcr;
-        config.model_dir = Some(empty_models.to_string_lossy().into_owned());
+        let config = ConversionConfig {
+            output_dir: Some(out_dir.to_string_lossy().into_owned()),
+            mode: crate::model::ConversionMode::ForceOcr,
+            model_dir: Some(empty_models.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
         let (tx, rx) = crossbeam_channel::unbounded();
         let mut pipeline = ConversionPipeline::new(config, tx, CancellationToken::new());
         let err = pipeline.run_task("task-nomodel", &pdf).unwrap_err();
@@ -1423,9 +1434,11 @@ mod tests {
         let pages: &[Option<&[&str]>] = &[None, None, None];
         let pdf = write_pdf(&dir, "ocrfail.pdf", pages);
         let out_dir = dir.join("out");
-        let mut config = ConversionConfig::default();
-        config.output_dir = Some(out_dir.to_string_lossy().into_owned());
-        config.mode = crate::model::ConversionMode::ForceOcr;
+        let config = ConversionConfig {
+            output_dir: Some(out_dir.to_string_lossy().into_owned()),
+            mode: crate::model::ConversionMode::ForceOcr,
+            ..Default::default()
+        };
         let (tx, rx) = crossbeam_channel::unbounded();
         let calls = Arc::new(AtomicUsize::new(0));
         let mut backend = FakeOcr::new(calls.clone());
@@ -1462,8 +1475,10 @@ mod tests {
         let pdf = dir.join("cover.pdf");
         std::fs::write(&pdf, build_test_pdf_streams(&[cover, title, blank, body])).unwrap();
         let out_dir = dir.join("out");
-        let mut config = ConversionConfig::default();
-        config.output_dir = Some(out_dir.to_string_lossy().into_owned());
+        let config = ConversionConfig {
+            output_dir: Some(out_dir.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
         let (tx, rx) = crossbeam_channel::unbounded();
         let mut pipeline = ConversionPipeline::new(config, tx, CancellationToken::new());
         let outcome = pipeline.run_task("task-cover", &pdf).unwrap();
@@ -1529,10 +1544,12 @@ mod tests {
         std::fs::write(&pdf, build_test_pdf_streams(&[page1, page2])).unwrap();
         let out_dir = dir.join("out");
         let dump_path = dir.join("dump").join("layout-ir.json");
-        let mut config = ConversionConfig::default();
-        config.output_dir = Some(out_dir.to_string_lossy().into_owned());
-        config.layout_mode = LayoutMode::Auto;
-        config.dump_layout_ir = Some(dump_path.to_string_lossy().into_owned());
+        let config = ConversionConfig {
+            output_dir: Some(out_dir.to_string_lossy().into_owned()),
+            layout_mode: LayoutMode::Auto,
+            dump_layout_ir: Some(dump_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
 
         let (tx, _rx) = crossbeam_channel::unbounded();
         let mut pipeline = ConversionPipeline::new(config, tx, CancellationToken::new());
@@ -1568,7 +1585,7 @@ mod tests {
         let elements = pages[0]["elements"].as_array().unwrap();
         assert!(!elements.is_empty());
         assert_eq!(value["ast"]["page_count"], 2);
-        assert!(value["ast"]["blocks"].as_array().unwrap().len() >= 1);
+        assert!(!value["ast"]["blocks"].as_array().unwrap().is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1579,9 +1596,11 @@ mod tests {
             let pages: &[Option<&[&str]>] = &[Some(&["A simple single column line."]), None];
             let pdf = write_pdf(&dir, "book.pdf", pages);
             let out_dir = dir.join("out");
-            let mut config = ConversionConfig::default();
-            config.output_dir = Some(out_dir.to_string_lossy().into_owned());
-            config.layout_mode = mode;
+            let config = ConversionConfig {
+                output_dir: Some(out_dir.to_string_lossy().into_owned()),
+                layout_mode: mode,
+                ..Default::default()
+            };
             let (tx, _rx) = crossbeam_channel::unbounded();
             let mut pipeline = ConversionPipeline::new(config, tx, CancellationToken::new());
             let outcome = pipeline.run_task("task-mode", &pdf).unwrap();
@@ -1597,8 +1616,10 @@ mod tests {
         let pages: &[Option<&[&str]>] = &[None, None];
         let pdf = write_pdf(&dir, "blank.pdf", pages);
         let out_dir = dir.join("out");
-        let mut config = ConversionConfig::default();
-        config.output_dir = Some(out_dir.to_string_lossy().into_owned());
+        let config = ConversionConfig {
+            output_dir: Some(out_dir.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
         let (tx, _rx) = crossbeam_channel::unbounded();
         let mut pipeline = ConversionPipeline::new(config, tx, CancellationToken::new());
         let outcome = pipeline.run_task("task-blank", &pdf).unwrap();

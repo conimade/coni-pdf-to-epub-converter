@@ -50,7 +50,7 @@ pub fn action_button(
         .items_center()
         .justify_center()
         .active(|s| s.opacity(0.7))
-        .on_press(move || on_press());
+        .on_press(on_press);
     if let Some(b) = border {
         v = v.border(px(1.0)).border_color(b);
     }

@@ -222,11 +222,24 @@ pub enum SemanticBlock {
     PageBreak,
 }
 
+/// A native PDF outline / bookmark entry (authoritative table of contents).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BookmarkEntry {
+    pub title: String,
+    /// Outline depth, 1-based (1 = top-level chapter).
+    pub level: u8,
+    /// 0-based target page index.
+    pub page_index: usize,
+}
+
 /// Result of layout reconstruction: ordered semantic blocks for the whole book.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DocumentAST {
     pub page_count: usize,
     pub blocks: Vec<SemanticBlock>,
+    /// Native PDF bookmarks extracted from the document outline (V1.2.1).
+    #[serde(default)]
+    pub bookmarks: Vec<BookmarkEntry>,
 }
 
 #[cfg(test)]
@@ -337,6 +350,11 @@ mod tests {
         let ast = DocumentAST {
             page_count: 2,
             blocks,
+            bookmarks: vec![BookmarkEntry {
+                title: "Chapter 1".into(),
+                level: 1,
+                page_index: 0,
+            }],
         };
         let json = serde_json::to_string(&ast).unwrap();
         let back: DocumentAST = serde_json::from_str(&json).unwrap();

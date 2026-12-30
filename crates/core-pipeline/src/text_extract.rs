@@ -14,8 +14,8 @@ use crate::error::{PipelineError, Result};
 use crate::image_encode::compress_image_for_epub;
 use crate::model::{Chapter, ContentBlock, ImageAsset};
 use layout_ir::{
-    ExtractSource, FillBox, ImageRegion, LineOrientation, NormRect, PageIR, RawElement, RuleLine,
-    TextSpan,
+    BookmarkEntry, ExtractSource, FillBox, ImageRegion, LineOrientation, NormRect, PageIR,
+    RawElement, RuleLine, TextSpan,
 };
 
 /// A single character with its top-down bounding box in PDF points.
@@ -1129,6 +1129,57 @@ pub fn extract_layout_page(
         },
         images: raw.images,
     })
+}
+
+/// Maximum nesting depth of native PDF bookmarks kept in the document IR.
+pub const MAX_BOOKMARK_DEPTH: u8 = 4;
+
+fn collect_bookmark_tree(
+    bookmark: &PdfBookmark,
+    level: u8,
+    page_count: usize,
+    out: &mut Vec<BookmarkEntry>,
+) {
+    if level > MAX_BOOKMARK_DEPTH {
+        return;
+    }
+    let title = bookmark.title().unwrap_or_default();
+    let title = title.trim().to_string();
+    let page_index = bookmark
+        .destination()
+        .and_then(|d| d.page_index().ok())
+        .map(|i| i.max(0) as usize);
+    if let (false, Some(page_index)) = (title.is_empty(), page_index) {
+        if page_index < page_count {
+            out.push(BookmarkEntry {
+                title,
+                level,
+                page_index,
+            });
+        }
+    }
+    if level < MAX_BOOKMARK_DEPTH {
+        for child in bookmark.iter_direct_children() {
+            collect_bookmark_tree(&child, level + 1, page_count, out);
+        }
+    }
+}
+
+/// Extract the native PDF outline tree as a flattened, level-accurate list.
+///
+/// Recursion is limited to [`MAX_BOOKMARK_DEPTH`] levels; empty titles and
+/// bookmarks targeting out-of-range pages are dropped. The result is stored on
+/// [`layout_ir::DocumentAST::bookmarks`] (and therefore serialized by
+/// `--dump-layout-ir`).
+pub fn extract_bookmarks(doc: &PdfDocument<'_>, page_count: usize) -> Vec<BookmarkEntry> {
+    let mut out = Vec::new();
+    let Some(root) = doc.bookmarks().root() else {
+        return out;
+    };
+    for bookmark in root.iter_siblings() {
+        collect_bookmark_tree(&bookmark, 1, page_count, &mut out);
+    }
+    out
 }
 
 /// Serialize any Layout IR structure to pretty JSON (used by

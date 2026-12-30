@@ -551,28 +551,26 @@ fn render_chapter_xhtml(
                 page_label,
                 target_chapter,
             } => {
+                let clean_title = strip_toc_leaders(title);
+                let clean_label = strip_toc_leaders(page_label);
                 let title_html = if let Some(target) = target_chapter
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    let href = if target.starts_with('#') || target.contains('/') {
-                        target.to_string()
-                    } else {
-                        format!("{target}")
-                    };
+                    let href = target.to_string();
                     format!(
                         "<a href=\"{}\">{}</a>",
                         escape_xml(&href),
-                        escape_xml(title.trim())
+                        escape_xml(&clean_title)
                     )
                 } else {
-                    escape_xml(title.trim())
+                    escape_xml(&clean_title)
                 };
                 body.push_str(&format!(
                     "<p class=\"toc-entry\"><span class=\"toc-title\">{}</span><span class=\"toc-page\">{}</span></p>\n",
                     title_html,
-                    escape_xml(page_label.trim())
+                    escape_xml(clean_label.trim())
                 ));
             }
             ContentBlock::FootnoteSection { notes } => {
@@ -698,6 +696,40 @@ fn render_chapter_xhtml(
         heading = heading,
         body = body,
     )
+}
+
+/// Remove TOC leader runs (`....`, `····`, `----`, 3+ chars) from a title or
+/// page label while preserving the remaining text for two-column alignment.
+fn strip_toc_leaders(text: &str) -> String {
+    let chars: Vec<char> = text.trim().chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        if matches!(chars[i], '.' | '·' | '-' | '…') {
+            let start = i;
+            let leader = chars[i];
+            while i < chars.len()
+                && (chars[i] == leader || matches!(chars[i], '·' | '.') && matches!(leader, '·' | '.'))
+            {
+                i += 1;
+            }
+            if i - start >= 3 {
+                // Drop the leader run; keep a single separating space if the
+                // following character is not whitespace.
+                if !out.is_empty() && !out.ends_with(' ') {
+                    // no-op: trailing whitespace is trimmed below
+                }
+                continue;
+            }
+            for c in &chars[start..i] {
+                out.push(*c);
+            }
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out.trim().to_string()
 }
 
 fn chapter_href(index: usize) -> String {

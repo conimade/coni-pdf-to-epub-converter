@@ -9,8 +9,8 @@
 
 use std::collections::HashMap;
 
-use crate::ir::{PageIR, RawElement};
-use crate::xycut::page_gutter_center;
+use crate::ir::{PageIR, RawElement, TextSpan};
+use crate::xycut::{build_physical_lines, page_gutter_center};
 
 /// Whole-book layout priors computed in Pass 1.
 #[derive(Debug, Clone, PartialEq)]
@@ -28,6 +28,10 @@ pub struct BookLayoutModel {
     pub page_count: usize,
     /// Fraction of pages supporting `gutter_prior` (0.0 when none).
     pub gutter_support: f32,
+    /// True when >= 65% of text pages have a median line width above 75% of
+    /// the book content width (typical single-column book). In `Auto` mode
+    /// this locks the whole book to `SingleColumn`.
+    pub single_column_lock: bool,
 }
 
 impl Default for BookLayoutModel {
@@ -39,6 +43,7 @@ impl Default for BookLayoutModel {
             indent_step: None,
             page_count: 0,
             gutter_support: 0.0,
+            single_column_lock: false,
         }
     }
 }
@@ -115,6 +120,46 @@ impl BookLayoutProfiler {
         let book_x0 = quantile(&x0s, 0.05).unwrap_or(0.0);
         let book_x1 = quantile(&x1s, 0.95).unwrap_or(1.0);
 
+        // Whole-book single-column lock: share of text pages whose median line
+        // width exceeds 75% of the book content width.
+        let content_width = (book_x1 - book_x0).max(1e-4);
+        let mut text_pages = 0usize;
+        let mut wide_pages = 0usize;
+        for page in pages {
+            let spans: Vec<&TextSpan> = page
+                .elements
+                .iter()
+                .filter_map(|e| match e {
+                    RawElement::TextSpan(s)
+                        if s.bbox.y1 > 0.08 && s.bbox.y0 < 0.92 && !s.text.trim().is_empty() =>
+                    {
+                        Some(s)
+                    }
+                    _ => None,
+                })
+                .collect();
+            if spans.is_empty() {
+                continue;
+            }
+            text_pages += 1;
+            let lines = build_physical_lines(&spans);
+            let mut widths: Vec<f32> = lines
+                .iter()
+                .map(|l| l.bbox.width())
+                .filter(|w| w.is_finite() && *w > 0.0)
+                .collect();
+            if widths.is_empty() {
+                continue;
+            }
+            widths.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let median = widths[widths.len() / 2];
+            if median > content_width * 0.75 {
+                wide_pages += 1;
+            }
+        }
+        let single_column_lock =
+            text_pages > 0 && wide_pages as f32 / text_pages as f32 >= 0.65;
+
         // Gutter histogram: bucket width 0.01 over [0.42, 0.58].
         let mut buckets: HashMap<i32, Vec<f32>> = HashMap::new();
         for page in pages {
@@ -170,6 +215,7 @@ impl BookLayoutProfiler {
             indent_step,
             page_count,
             gutter_support,
+            single_column_lock,
         }
     }
 }
@@ -254,5 +300,14 @@ mod tests {
             .collect();
         let model = BookLayoutProfiler::analyze(&pages);
         assert!(model.gutter_prior.is_none());
+        assert!(model.single_column_lock);
+    }
+
+    #[test]
+    fn two_column_book_does_not_lock_single_column() {
+        let pages: Vec<PageIR> = (0..5).map(two_col_page).collect();
+        let model = BookLayoutProfiler::analyze(&pages);
+        assert!(!model.single_column_lock);
+        assert!(model.gutter_prior.is_some());
     }
 }

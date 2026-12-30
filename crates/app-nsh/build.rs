@@ -70,7 +70,7 @@ fn build_icon() -> Vec<u8> {
             if x != 14 && !(y == 11 || y == 15 || y == 19) {
                 continue;
             }
-            if y == 8 || y == 23 || x == 7 || (x >= 11 && x <= 15 && y >= 10 && y <= 21) {
+            if y == 8 || y == 23 || x == 7 || ((11..=15).contains(&x) && (10..=21).contains(&y)) {
                 // outline of left page
                 let i = (y * SIZE + x) * 4;
                 pixels[i] = white.0;
@@ -82,7 +82,7 @@ fn build_icon() -> Vec<u8> {
     }
     for y in 8..24 {
         for x in 17..25 {
-            if y == 8 || y == 23 || x == 24 || (x >= 16 && x <= 20 && y >= 10 && y <= 21) {
+            if y == 8 || y == 23 || x == 24 || ((16..=20).contains(&x) && (10..=21).contains(&y)) {
                 let i = (y * SIZE + x) * 4;
                 pixels[i] = white.0;
                 pixels[i + 1] = white.1;
@@ -132,7 +132,7 @@ fn build_icon() -> Vec<u8> {
         }
     }
     // AND mask: all zeros (opaque icon).
-    ico.extend(std::iter::repeat(0u8).take(and_len));
+    ico.extend(std::iter::repeat_n(0u8, and_len));
     ico
 }
 

@@ -777,7 +777,7 @@ pub fn sort_reading_order(boxes: &mut Vec<OcrTextBox>, page_width: f32) {
 /// configured output mode.
 ///
 /// * [`OcrOutputMode::Reflow`]: paragraphs as `ContentBlock::Paragraph`.
-/// * [`OcrOutputMode::OriginalImageWithHiddenText`]: single
+/// * `OcrOutputMode::OriginalImageWithHiddenText`: single
 ///   `ContentBlock::OcrFallbackPage` referencing the full-page scan asset.
 pub fn ocr_to_blocks(
     result: &OcrPageResult,

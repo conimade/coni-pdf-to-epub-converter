@@ -489,11 +489,90 @@ fn close_open_block(blocks: &mut [MergedBlock], open: &mut Option<OpenParagraph>
 /// Geometric paragraph merger with cross-page state.
 pub struct ParagraphMerger<'a> {
     profiler: &'a TypographyProfiler,
+    /// Whether font-size/bold heading heuristics are allowed. Disabled when
+    /// native PDF bookmarks are the authoritative heading source.
+    heading_inference: bool,
+}
+
+/// Caption prefixes that must never be promoted to fallback headings.
+const FALLBACK_HEADING_CAPTION_PREFIXES: &[&str] = &[
+    "figure", "fig.", "fig ", "table", "图", "圖", "表", "插图", "圖表", "chart",
+];
+
+/// Stricter fallback heading predicate (used only when the PDF has no
+/// authoritative bookmarks): single-line standalone block, 2..=60 chars, not
+/// ending in comma/period, and not a Figure/Table/图/表 caption.
+fn is_valid_fallback_heading_text(text: &str) -> bool {
+    let t = text.trim();
+    let n = t.chars().count();
+    if !(2..=60).contains(&n) {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    if FALLBACK_HEADING_CAPTION_PREFIXES
+        .iter()
+        .any(|p| lower.starts_with(p))
+    {
+        return false;
+    }
+    let last = t.chars().last();
+    !matches!(last, Some(',' | '.' | '，' | '。'))
+}
+
+fn is_standalone_heading_line(lines: &[PhysicalLine], idx: usize) -> bool {
+    let line = &lines[idx];
+    let same_style = |other: &PhysicalLine| {
+        other.column_id == line.column_id
+            && (other.font_size - line.font_size).abs() <= 0.75
+            && other.is_bold == line.is_bold
+    };
+    let adjacent = |other: &PhysicalLine| {
+        let gap = if other.bbox.y0 >= line.bbox.y1 {
+            other.bbox.y0 - line.bbox.y1
+        } else if line.bbox.y0 >= other.bbox.y1 {
+            line.bbox.y0 - other.bbox.y1
+        } else {
+            0.0
+        };
+        gap <= line.bbox.height().max(other.bbox.height()).max(1e-4) * 0.8
+    };
+    if idx > 0 && same_style(&lines[idx - 1]) && adjacent(&lines[idx - 1]) {
+        return false;
+    }
+    if idx + 1 < lines.len() && same_style(&lines[idx + 1]) && adjacent(&lines[idx + 1]) {
+        return false;
+    }
+    true
 }
 
 impl<'a> ParagraphMerger<'a> {
     pub fn new(profiler: &'a TypographyProfiler) -> Self {
-        Self { profiler }
+        Self {
+            profiler,
+            heading_inference: true,
+        }
+    }
+
+    /// Create a merger with heading inference explicitly enabled/disabled.
+    pub fn with_heading_inference(profiler: &'a TypographyProfiler, enabled: bool) -> Self {
+        Self {
+            profiler,
+            heading_inference: enabled,
+        }
+    }
+
+    fn detected_heading_level(&self, lines: &[PhysicalLine], idx: usize) -> Option<u8> {
+        if !self.heading_inference {
+            return None;
+        }
+        let line = &lines[idx];
+        if !is_valid_fallback_heading_text(&line.text) {
+            return None;
+        }
+        if !is_standalone_heading_line(lines, idx) {
+            return None;
+        }
+        self.profiler.heading_level(line)
     }
 
     /// Merge all pages in reading order.
@@ -513,12 +592,12 @@ impl<'a> ParagraphMerger<'a> {
                         continue;
                     };
                     blocks.push(MergedBlock {
+                        text: format!("{title} {page_label}"),
                         kind: MergedKind::TocEntry {
                             title,
                             page_label,
                             target_chapter: None,
                         },
-                        text: line.text.trim().to_string(),
                         page_idx: page.page_index,
                         indent: false,
                         font_size: line.font_size,
@@ -545,6 +624,33 @@ impl<'a> ParagraphMerger<'a> {
                     i += 1;
                     continue;
                 }
+                // ---- Printed TOC lines anywhere on a page ---------------------
+                // A leader line must never be merged into a prose paragraph,
+                // even when the page as a whole is not a TOC page.
+                if let Some((title, page_label)) = parse_toc_line(&line.text) {
+                    close_open_block(&mut blocks, &mut open);
+                    open_heading = None;
+                    blocks.push(MergedBlock {
+                        text: format!("{title} {page_label}"),
+                        kind: MergedKind::TocEntry {
+                            title,
+                            page_label,
+                            target_chapter: None,
+                        },
+                        page_idx: page.page_index,
+                        indent: false,
+                        font_size: line.font_size,
+                        is_bold: line.is_bold,
+                        is_monospace: line.is_monospace,
+                        column_id: line.column_id,
+                        column_left: line.column_left,
+                        column_right: line.column_right,
+                        top_y: line.bbox.y0,
+                    });
+                    i += 1;
+                    continue;
+                }
+
                 // ---- Margin notes (side columns) ------------------------------
                 if line.is_margin_note {
                     blocks.push(MergedBlock {
@@ -575,6 +681,8 @@ impl<'a> ParagraphMerger<'a> {
                         0.01
                     };
                     let mut items = vec![first_content];
+                    let mut item_count = 1usize;
+                    let mut has_hanging_continuation = false;
                     let mut j = i + 1;
                     while j < page.lines.len() {
                         let l = &page.lines[j];
@@ -590,10 +698,12 @@ impl<'a> ParagraphMerger<'a> {
                                 break;
                             }
                             items.push(content);
+                            item_count += 1;
                             j += 1;
                             continue;
                         }
                         if l.bbox.x0 > bullet_x0 + hanging {
+                            has_hanging_continuation = true;
                             if let Some(last) = items.last_mut() {
                                 *last = join_paragraph_text(last, l.text.trim());
                             }
@@ -602,25 +712,30 @@ impl<'a> ParagraphMerger<'a> {
                         }
                         break;
                     }
-                    blocks.push(MergedBlock {
-                        kind: MergedKind::List { ordered, items },
-                        text: line.text.trim().to_string(),
-                        page_idx: page.page_index,
-                        indent: false,
-                        font_size: line.font_size,
-                        is_bold: line.is_bold,
-                        is_monospace: line.is_monospace,
-                        column_id: line.column_id,
-                        column_left: line.column_left,
-                        column_right: line.column_right,
-                        top_y: line.bbox.y0,
-                    });
-                    i = j;
-                    continue;
+                    // Require a genuine list shape: hanging-indented wrap or a
+                    // sequence of >=2 list items. A lone numbered sentence is
+                    // left to the prose/heading path instead of becoming <ul>.
+                    if has_hanging_continuation || item_count >= 2 {
+                        blocks.push(MergedBlock {
+                            kind: MergedKind::List { ordered, items },
+                            text: line.text.trim().to_string(),
+                            page_idx: page.page_index,
+                            indent: false,
+                            font_size: line.font_size,
+                            is_bold: line.is_bold,
+                            is_monospace: line.is_monospace,
+                            column_id: line.column_id,
+                            column_left: line.column_left,
+                            column_right: line.column_right,
+                            top_y: line.bbox.y0,
+                        });
+                        i = j;
+                        continue;
+                    }
                 }
 
                 // ---- Headings -------------------------------------------------
-                if let Some(level) = self.profiler.heading_level(line) {
+                if let Some(level) = self.detected_heading_level(&page.lines, i) {
                     close_open_block(&mut blocks, &mut open);
                     let can_extend_heading = open_heading
                         .as_ref()
@@ -670,7 +785,7 @@ impl<'a> ParagraphMerger<'a> {
                     while j < page.lines.len() {
                         let l = &page.lines[j];
                         if l.column_id != col
-                            || self.profiler.heading_level(l).is_some()
+                            || self.profiler.heading_level(l).is_some() && self.heading_inference
                             || !is_code_line(l)
                         {
                             break;
@@ -1145,6 +1260,37 @@ mod tests {
             other => panic!("expected TocEntry, got {other:?}"),
         }
         assert_eq!(parse_toc_line("no leaders 12"), None);
+        // Different leader glyphs are stripped while title/label stay aligned.
+        assert_eq!(
+            parse_toc_line("Chapter 3 ········ 45"),
+            Some(("Chapter 3".to_string(), "45".to_string()))
+        );
+        assert_eq!(
+            parse_toc_line("Appendix A -------- 99"),
+            Some(("Appendix A".to_string(), "99".to_string()))
+        );
+        // A leader line on a mixed prose page must not merge into a paragraph.
+        let h = 12.0 / PAGE_H;
+        let mixed = vec![
+            line("Ordinary prose that starts before the printed toc line", 0.1, 0.10, 0.9, 12.0, 0, 0.1),
+            line("Chapter 4 ........ 56", 0.1, 0.10 + h * 1.5, 0.9, 12.0, 0, 0.1),
+            line("and continues as prose afterwards.", 0.1, 0.10 + h * 3.0, 0.9, 12.0, 0, 0.1),
+        ];
+        let input = PageLayoutInput {
+            page_index: 0,
+            page_width_pt: PAGE_W,
+            page_height_pt: PAGE_H,
+            lines: mixed,
+        };
+        let blocks = merge_paragraphs(&[input], &f);
+        assert!(blocks.iter().any(|b| matches!(
+            &b.kind,
+            MergedKind::TocEntry { title, page_label, .. }
+                if title == "Chapter 4" && page_label == "56"
+        )), "{blocks:?}");
+        assert!(blocks.iter().all(|b| !b
+            .text
+            .contains("........")), "{blocks:?}");
     }
 
     #[test]
@@ -1180,6 +1326,22 @@ mod tests {
         assert_eq!(
             parse_list_line("1. ordered item"),
             Some((true, "ordered item".to_string()))
+        );
+        // A single numbered prose sentence without hanging indent is not a list.
+        let lone = vec![
+            line("1. This is a normal prose sentence rather than a list.", 0.1, 0.20, 0.9, 12.0, 0, 0.1),
+            line("Its continuation starts at the ordinary column margin.", 0.1, 0.20 + h * 1.2, 0.9, 12.0, 0, 0.1),
+        ];
+        let input = PageLayoutInput {
+            page_index: 0,
+            page_width_pt: PAGE_W,
+            page_height_pt: PAGE_H,
+            lines: lone,
+        };
+        let blocks = merge_paragraphs(&[input], &f);
+        assert!(
+            !blocks.iter().any(|b| matches!(b.kind, MergedKind::List { .. })),
+            "{blocks:?}"
         );
     }
 

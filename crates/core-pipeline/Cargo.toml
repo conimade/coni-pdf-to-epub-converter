@@ -14,12 +14,12 @@ crossbeam-channel.workspace = true
 image.workspace = true
 mozjpeg-rs.workspace = true
 zip.workspace = true
-quick-xml.workspace = true
 sha2.workspace = true
 tokio.workspace = true
-rayon.workspace = true
-walkdir.workspace = true
 ureq.workspace = true
 pdfium-render.workspace = true
 ort.workspace = true
 ndarray.workspace = true
+
+[dev-dependencies]
+quick-xml.workspace = true

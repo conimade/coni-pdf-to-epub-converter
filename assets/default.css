@@ -8,10 +8,20 @@ body {
   font-family: "Noto Serif CJK SC", "Source Han Serif SC", "Songti SC", Georgia, serif;
   line-height: 1.65;
   margin: 5%;
+  padding: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   color: #1a1a1a;
   background-color: #ffffff;
   text-align: justify;
   word-wrap: break-word;
+  overflow-wrap: break-word;
+  word-break: break-word;
+}
+
+h1, h2, h3, h4, h5, h6 {
+  word-wrap: break-word;
+  overflow-wrap: break-word;
 }
 
 h1, h2, h3, h4, h5, h6 {
@@ -68,6 +78,8 @@ li {
 
 table {
   width: 100%;
+  max-width: 100%;
+  table-layout: fixed;
   border-collapse: collapse;
   margin: 1em 0;
   font-size: 0.9em;
@@ -77,6 +89,9 @@ th, td {
   border: 1px solid #ccc;
   padding: 0.4em 0.6em;
   text-align: left;
+  word-wrap: break-word;
+  overflow-wrap: break-word;
+  word-break: break-word;
 }
 
 blockquote.callout {
@@ -112,11 +127,34 @@ aside.margin-note {
   margin: 0.4em 0;
 }
 
+/* TOC rows: simple table layout avoids reader-specific Flexbox bugs. */
 .toc-entry {
-  display: flex;
-  justify-content: space-between;
+  display: table;
+  width: 100%;
+  table-layout: fixed;
+  margin: 0.25em 0;
+  padding: 0;
   text-indent: 0;
   text-align: left;
+}
+
+.toc-title,
+.toc-page {
+  display: table-cell;
+  vertical-align: bottom;
+}
+
+.toc-title {
+  padding-right: 0.5em;
+  word-wrap: break-word;
+  overflow-wrap: break-word;
+  word-break: break-word;
+}
+
+.toc-page {
+  width: 4em;
+  text-align: right;
+  white-space: nowrap;
 }
 
 /* Code blocks: preserve indentation, wrap long lines for narrow screens. */
@@ -125,9 +163,12 @@ pre {
   color: #1a1a1a;
   padding: 0.8em;
   border-radius: 4px;
+  max-width: 100%;
+  box-sizing: border-box;
   overflow-x: auto;
   white-space: pre-wrap;
   word-wrap: break-word;
+  overflow-wrap: anywhere;
   font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
   font-size: 0.9em;
   line-height: 1.4;
@@ -169,6 +210,11 @@ figcaption {
 }
 
 figure img, .ocr-fallback-page img, .page-image img {
+  max-width: 100%;
+  height: auto;
+}
+
+img, image, svg {
   max-width: 100%;
   height: auto;
 }
@@ -242,4 +288,18 @@ nav#toc a {
   figcaption {
     color: #b5b5b5;
   }
+}
+
+/* Narrow screens / small phone readers: compact safe margins. */
+@media (max-width: 480px) {
+  body {
+    margin: 1em 0.75em;
+    line-height: 1.6;
+  }
+  h1 { font-size: 1.4em; }
+  h2 { font-size: 1.22em; }
+  h3 { font-size: 1.1em; }
+  th, td { padding: 0.3em 0.35em; }
+  pre { padding: 0.6em; }
+  .toc-page { width: 3em; }
 }

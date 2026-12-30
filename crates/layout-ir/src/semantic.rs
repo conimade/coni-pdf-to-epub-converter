@@ -2,8 +2,8 @@
 
 use crate::geom::NormRect;
 use crate::ir::{
-    FillBox, FootnoteItem, ImageRegion, LineOrientation, PageIR, PhysicalLine, RawElement,
-    RuleLine, SemanticBlock, TextSpan,
+    BookmarkEntry, FillBox, FootnoteItem, ImageRegion, LineOrientation, PageIR, PhysicalLine,
+    RawElement, RuleLine, SemanticBlock, TextSpan,
 };
 use crate::paragraph::{
     join_paragraph_text, normalize_prose_text, MergedBlock, MergedKind, PageLayoutInput,
@@ -63,9 +63,9 @@ fn detect_page_captions(
             // Caption sits just below (or occasionally just above) the image.
             let below_gap = line.bbox.y0 - img.bbox.y1;
             let above_gap = img.bbox.y0 - line.bbox.y1;
-            let gap = if below_gap >= -0.01 && below_gap <= 0.06 {
+            let gap = if (-0.01..=0.06).contains(&below_gap) {
                 below_gap
-            } else if above_gap >= -0.01 && above_gap <= 0.03 {
+            } else if (-0.01..=0.03).contains(&above_gap) {
                 above_gap
             } else {
                 continue;
@@ -102,6 +102,24 @@ fn detect_page_captions(
     consumed
 }
 
+/// Keep only bookmarks with a non-empty title, a supported level and a target
+/// page inside the document.
+fn valid_bookmarks(bookmarks: &[BookmarkEntry], page_count: usize) -> Vec<&BookmarkEntry> {
+    bookmarks
+        .iter()
+        .filter(|b| {
+            !b.title.trim().is_empty()
+                && b.page_index < page_count
+                && (1..=4).contains(&b.level)
+        })
+        .collect()
+}
+
+/// Whether the bookmark list is authoritative (>= 3 valid entries).
+pub fn has_authoritative_bookmarks(bookmarks: &[BookmarkEntry], page_count: usize) -> bool {
+    valid_bookmarks(bookmarks, page_count).len() >= 3
+}
+
 /// Map merged blocks to semantic blocks. Images are interleaved per page by
 /// their vertical/column position, with bound captions attached.
 pub fn map_to_ast(
@@ -109,7 +127,10 @@ pub fn map_to_ast(
     merged: &[MergedBlock],
     profiler: &TypographyProfiler,
     page_images: &[Vec<(ImageRegion, Option<String>)>],
+    bookmarks: &[BookmarkEntry],
 ) -> crate::ir::DocumentAST {
+    let authoritative = valid_bookmarks(bookmarks, pages.len());
+    let bookmark_mode = authoritative.len() >= 3;
     let mut blocks: Vec<SemanticBlock> = Vec::new();
     let mut emitted_pages: Vec<usize> = Vec::new();
     let split_level = if merged
@@ -137,7 +158,15 @@ pub fn map_to_ast(
             .filter(|b| b.page_idx == page_idx)
             .collect();
         let images = page_images.get(pos).cloned().unwrap_or_default();
-        if page_blocks.is_empty() && images.is_empty() {
+        let page_bookmarks: Vec<&&BookmarkEntry> = if bookmark_mode {
+            authoritative
+                .iter()
+                .filter(|b| b.page_index == page_idx)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if page_blocks.is_empty() && images.is_empty() && page_bookmarks.is_empty() {
             continue;
         }
         if !emitted_pages.contains(&page_idx) {
@@ -145,6 +174,15 @@ pub fn map_to_ast(
                 blocks.push(SemanticBlock::PageBreak);
             }
             emitted_pages.push(page_idx);
+        }
+        // Native PDF bookmarks are the authoritative heading/TOC source. They
+        // are injected at the start of their target page with their exact level.
+        for bm in &page_bookmarks {
+            blocks.push(SemanticBlock::Heading {
+                level: bm.level.clamp(1, 4),
+                text: normalize_prose_text(bm.title.trim()),
+                page_idx,
+            });
         }
 
         // Determine, for each image, the insertion index in page_blocks.
@@ -257,6 +295,7 @@ pub fn map_to_ast(
     crate::ir::DocumentAST {
         page_count: pages.len(),
         blocks,
+        bookmarks: bookmarks.to_vec(),
     }
 }
 
@@ -361,7 +400,20 @@ fn detect_callouts(
 ) -> Vec<(FillBox, Vec<usize>, String)> {
     let mut results = Vec::new();
     let mut used: Vec<usize> = Vec::new();
+    // Representative body column width on this page. XY-Cut leaves can shrink
+    // around an isolated box, so take the widest leaf extent as the column
+    // width reference.
+    let page_col_width = lines
+        .iter()
+        .map(|l| l.column_right - l.column_left)
+        .filter(|w| w.is_finite() && *w > 1e-4)
+        .fold(0.0f32, f32::max);
     for fb in &page.fill_boxes {
+        // Require an explicit visual treatment (shaded background or a full
+        // border). A bare rectangle without either is not a callout.
+        if !fb.is_shaded && !fb.has_border {
+            continue;
+        }
         let mut matched: Vec<usize> = Vec::new();
         for (idx, line) in lines.iter().enumerate() {
             if used.contains(&idx) || line.text.trim().is_empty() {
@@ -372,6 +424,21 @@ fn detect_callouts(
             }
         }
         if matched.is_empty() {
+            continue;
+        }
+        // The box width must be 50%..=95% of the column width: narrow enough
+        // to be a callout, not a full-page outer frame.
+        let matched_width = matched
+            .iter()
+            .map(|&i| lines[i].column_right - lines[i].column_left)
+            .filter(|w| w.is_finite() && *w > 1e-4)
+            .fold(0.0f32, f32::max);
+        let col_width = page_col_width.max(matched_width);
+        if !(col_width.is_finite() && col_width > 1e-4) {
+            continue;
+        }
+        let ratio = fb.bbox.width() / col_width;
+        if !(0.50..=0.95).contains(&ratio) {
             continue;
         }
         matched.sort_by(|a, b| {
@@ -453,12 +520,13 @@ fn detect_wired_table(page: &PageIR, spans: &[&TextSpan]) -> Option<(NormRect, V
     }
     let h_ys = dedup_sorted(h_ys);
     let v_xs = dedup_sorted(v_xs);
-    if h_ys.len() < 2 || v_xs.len() < 2 {
+    // A closed rule grid must form at least 2 rows x 2 columns of regular cells.
+    if h_ys.len() < 3 || v_xs.len() < 3 {
         return None;
     }
     let row_count = h_ys.len() - 1;
     let col_count = v_xs.len() - 1;
-    if row_count < 1 || col_count < 1 {
+    if row_count < 2 || col_count < 2 {
         return None;
     }
     let mut grid: Vec<Vec<Vec<&TextSpan>>> = vec![vec![Vec::new(); col_count]; row_count];
@@ -666,24 +734,12 @@ fn detect_tables(
     let mut out = Vec::new();
     if let Some(wired) = detect_wired_table(page, spans) {
         out.push(wired);
-        // Remove spans consumed by the wired table before considering others.
-        let bbox = out[0].0;
-        let rest: Vec<&TextSpan> = spans
-            .iter()
-            .copied()
-            .filter(|s| !norm_center_inside(&bbox, s.bbox.center_x(), s.bbox.center_y()))
-            .collect();
-        if let Some(aligned) = detect_aligned_table(&rest, None, 3, 3) {
-            if out
-                .iter()
-                .all(|(b, _, _)| b.iou(&aligned.0) < 0.2)
-            {
-                out.push(aligned);
-            }
-        }
         return out;
     }
-    // Three-line table: horizontal rules without vertical dividers.
+    // Pure-whitespace unwired table inference is intentionally disabled:
+    // justified prose with wide inter-word gaps must never become a table.
+    // Tables without vertical rules are supported only through an explicit
+    // three-line vector rule set (top / header / bottom horizontal rules).
     let h_ys = dedup_sorted(
         page.rule_lines
             .iter()
@@ -691,32 +747,18 @@ fn detect_tables(
             .map(|r| r.bbox.center_y())
             .collect(),
     );
+    if h_ys.len() < 3 {
+        return out;
+    }
     let mut taken_boxes: Vec<NormRect> = Vec::new();
-    if h_ys.len() >= 2 {
-        for window in h_ys.windows(2) {
-            if let Some(t) = detect_aligned_table(spans, Some((window[0], window[1])), 2, 2) {
-                if taken_boxes.iter().all(|b| b.iou(&t.0) < 0.2) {
-                    taken_boxes.push(t.0);
-                    out.push(t);
-                }
-            }
-        }
-        // Also try the full rule-to-rule span (three-line table: top, header
-        // separator, bottom rule with >=2 data rows).
-        if out.is_empty() {
-            if let Some(t) = detect_aligned_table(
-                spans,
-                Some((h_ys[0], *h_ys.last().unwrap())),
-                2,
-                2,
-            ) {
+    for window in h_ys.windows(3) {
+        if let Some(t) =
+            detect_aligned_table(spans, Some((window[0], window[2])), 2, 2)
+        {
+            if taken_boxes.iter().all(|b| b.iou(&t.0) < 0.2) {
+                taken_boxes.push(t.0);
                 out.push(t);
             }
-        }
-    }
-    if out.is_empty() {
-        if let Some(t) = detect_aligned_table(spans, None, 3, 3) {
-            out.push(t);
         }
     }
     out
@@ -744,9 +786,9 @@ pub fn parse_footnote_marker(text: &str) -> Option<(String, String)> {
             return None;
         }
         (t[..end].to_string(), end)
-    } else if matches!(first, '*' | '†' | '‡') {
-        (first.to_string(), first.len_utf8())
-    } else if first.is_ascii_alphabetic() && t[first.len_utf8()..].starts_with(['.', ')']) {
+    } else if matches!(first, '*' | '†' | '‡')
+        || (first.is_ascii_alphabetic() && t[first.len_utf8()..].starts_with(['.', ')']))
+    {
         (first.to_string(), first.len_utf8())
     } else {
         return None;
@@ -912,22 +954,39 @@ fn extract_page_overlays(
 /// header/footer filter → XY-cut order → typography profile → paragraph merge
 /// → semantic AST with image placement & caption binding.
 pub fn reconstruct_pages(pages: &[PageIR], mode: LayoutMode) -> ReconciledLayout {
+    reconstruct_pages_with_bookmarks(pages, mode, &[])
+}
+
+/// Like [`reconstruct_pages`], but with native PDF bookmarks supplied as the
+/// authoritative heading/TOC source. When at least 3 valid bookmarks exist,
+/// font-size/bold heading inference is completely disabled.
+pub fn reconstruct_pages_with_bookmarks(
+    pages: &[PageIR],
+    mode: LayoutMode,
+    bookmarks: &[BookmarkEntry],
+) -> ReconciledLayout {
     if pages.is_empty() {
         return ReconciledLayout::default();
     }
+    let bookmark_mode = has_authoritative_bookmarks(bookmarks, pages.len());
     let filter = crate::header_footer::HeaderFooterFilter::detect(pages);
     let filtered = filter.filter_book(pages);
 
     // Pass 1: whole-book layout priors (content box, gutter prior, indent).
     let book_model = BookLayoutProfiler::analyze(&filtered);
     let gutter_prior = book_model.gutter_prior;
+    let effective_mode = if mode == LayoutMode::Auto && book_model.single_column_lock {
+        LayoutMode::Single
+    } else {
+        mode
+    };
 
     // Pass 2: XY-cut ordering per page + caption binding and image collection.
     let mut sorted_lines: Vec<Vec<PhysicalLine>> = Vec::with_capacity(filtered.len());
     let mut all_lines: Vec<PhysicalLine> = Vec::new();
     // First collect sorted lines without caption handling.
     for page in &filtered {
-        let lines = sort_page_with_prior(page, mode, gutter_prior);
+        let lines = sort_page_with_prior(page, effective_mode, gutter_prior);
         sorted_lines.push(lines);
     }
     all_lines.extend(sorted_lines.iter().flatten().cloned());
@@ -963,10 +1022,11 @@ pub fn reconstruct_pages(pages: &[PageIR], mode: LayoutMode) -> ReconciledLayout
                 let below = (line.bbox.y0 - img.bbox.y1).abs();
                 let above = (img.bbox.y0 - line.bbox.y1).abs();
                 let d = below.min(above);
-                if d <= 0.07 && img.bbox.x_overlap(&line.bbox) > 0.05 {
-                    if best.map(|(_, bd)| d < bd).unwrap_or(true) {
-                        best = Some((img_idx, d));
-                    }
+                if d <= 0.07
+                    && img.bbox.x_overlap(&line.bbox) > 0.05
+                    && best.map(|(_, bd)| d < bd).unwrap_or(true)
+                {
+                    best = Some((img_idx, d));
                 }
             }
             if let Some((img_idx, _)) = best {
@@ -1002,7 +1062,7 @@ pub fn reconstruct_pages(pages: &[PageIR], mode: LayoutMode) -> ReconciledLayout
             lines: remaining_lines,
         });
     }
-    let merger = ParagraphMerger::new(&profiler);
+    let merger = ParagraphMerger::with_heading_inference(&profiler, !bookmark_mode);
     let mut merged = merger.merge(&inputs);
     for overlay in semantic_overlays {
         let block = overlay.into_merged();
@@ -1012,7 +1072,7 @@ pub fn reconstruct_pages(pages: &[PageIR], mode: LayoutMode) -> ReconciledLayout
             .unwrap_or(merged.len());
         merged.insert(pos, block);
     }
-    let ast = map_to_ast(&filtered, &merged, &profiler, &page_images);
+    let ast = map_to_ast(&filtered, &merged, &profiler, &page_images, bookmarks);
     ReconciledLayout {
         ast,
         profiler,
@@ -1355,7 +1415,7 @@ mod tests {
     }
 
     #[test]
-    fn aligned_wide_gap_rows_become_unwired_table() {
+    fn aligned_wide_gap_rows_are_not_inferred_as_table_without_rules() {
         let cell = |text: &str, x0: f32, y0: f32| {
             RawElement::TextSpan(span(
                 text,
@@ -1366,7 +1426,7 @@ mod tests {
         };
         let elements = vec![
             RawElement::TextSpan(span(
-                "Body text before the table.",
+                "Body text before the suspicious aligned rows.",
                 (0.1, 0.10, 0.8, 0.115),
                 12.0,
                 false,
@@ -1389,6 +1449,53 @@ mod tests {
             ..Default::default()
         };
         let ast = reconstruct_pages(&[page], LayoutMode::Auto).ast;
+        assert!(
+            !ast.blocks
+                .iter()
+                .any(|b| matches!(b, SemanticBlock::Table { .. })),
+            "whitespace-only alignment must not become a table: {:?}",
+            ast.blocks
+        );
+    }
+
+    #[test]
+    fn three_line_rule_table_is_detected_but_whitespace_is_not() {
+        let cell = |text: &str, x0: f32, y0: f32| {
+            RawElement::TextSpan(span(
+                text,
+                (x0, y0, x0 + 0.08, y0 + 0.014),
+                10.0,
+                false,
+            ))
+        };
+        let elements = vec![
+            cell("ColA", 0.10, 0.22),
+            cell("ColB", 0.50, 0.22),
+            cell("a1", 0.10, 0.30),
+            cell("b1", 0.50, 0.30),
+            cell("a2", 0.10, 0.38),
+            cell("b2", 0.50, 0.38),
+            RawElement::TextSpan(span(
+                "A regular body paragraph after the three line table that is long enough to be prose.",
+                (0.1, 0.55, 0.85, 0.565),
+                12.0,
+                false,
+            )),
+        ];
+        let mut page = PageIR {
+            page_index: 0,
+            width_pt: 600.0,
+            height_pt: 800.0,
+            elements,
+            ..Default::default()
+        };
+        for y in [0.20, 0.26, 0.42] {
+            page.rule_lines.push(RuleLine {
+                bbox: NormRect::new(0.1, y, 0.9, y + 0.003),
+                orientation: LineOrientation::Horizontal,
+            });
+        }
+        let ast = reconstruct_pages(&[page], LayoutMode::Auto).ast;
         let table = ast
             .blocks
             .iter()
@@ -1396,14 +1503,44 @@ mod tests {
                 SemanticBlock::Table { headers, rows } => Some((headers.clone(), rows.clone())),
                 _ => None,
             })
-            .expect("aligned table");
-        assert_eq!(table.0, vec!["ColA", "ColB", "ColC"]);
+            .expect("three-line table");
+        assert_eq!(table.0, vec!["ColA", "ColB"]);
         assert_eq!(table.1.len(), 2, "{:?}", table.1);
-        // Table rows must not leak into prose paragraphs.
-        assert!(!ast.blocks.iter().any(|b| matches!(
-            b,
-            SemanticBlock::Paragraph { text, .. } if text.contains("ColA")
-        )));
+    }
+
+    #[test]
+    fn full_width_page_frame_is_not_a_callout() {
+        let elements = vec![
+            RawElement::TextSpan(span(
+                "Regular body text inside a decorative page frame.",
+                (0.12, 0.20, 0.88, 0.215),
+                12.0,
+                false,
+            )),
+            RawElement::TextSpan(span(
+                "Another body line keeps the frame from being a callout.",
+                (0.12, 0.25, 0.88, 0.265),
+                12.0,
+                false,
+            )),
+        ];
+        let page = PageIR {
+            page_index: 0,
+            width_pt: 600.0,
+            height_pt: 800.0,
+            elements,
+            fill_boxes: vec![FillBox {
+                bbox: NormRect::new(0.02, 0.02, 0.98, 0.98),
+                has_border: true,
+                is_shaded: false,
+            }],
+            ..Default::default()
+        };
+        let ast = reconstruct_pages(&[page], LayoutMode::Auto).ast;
+        assert!(!ast
+            .blocks
+            .iter()
+            .any(|b| matches!(b, SemanticBlock::Callout { .. })));
     }
 
     #[test]
@@ -1417,13 +1554,13 @@ mod tests {
             )),
             RawElement::TextSpan(span(
                 "Note: keep this together",
-                (0.15, 0.52, 0.8, 0.535),
+                (0.15, 0.52, 0.72, 0.535),
                 11.0,
                 false,
             )),
             RawElement::TextSpan(span(
                 "inside the shaded box.",
-                (0.15, 0.55, 0.8, 0.565),
+                (0.15, 0.55, 0.72, 0.565),
                 11.0,
                 false,
             )),
@@ -1440,7 +1577,8 @@ mod tests {
             height_pt: 800.0,
             elements,
             fill_boxes: vec![FillBox {
-                bbox: NormRect::new(0.10, 0.48, 0.90, 0.62),
+                // 0.63 wide inside the 0.70-wide single-column body = 90%.
+                bbox: NormRect::new(0.12, 0.48, 0.75, 0.62),
                 has_border: true,
                 is_shaded: true,
             }],

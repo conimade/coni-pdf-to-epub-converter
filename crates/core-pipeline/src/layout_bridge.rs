@@ -1,6 +1,6 @@
 //! Bridge between the Layout IR `DocumentAST` and the EPUB `BookDocument` model.
 
-use layout_ir::{DocumentAST, SemanticBlock};
+use layout_ir::{has_authoritative_bookmarks, DocumentAST, SemanticBlock};
 
 use crate::model::{
     BookDocument, BookMetadata, Chapter, ContentBlock, ImageAsset,
@@ -20,7 +20,12 @@ pub fn ast_to_book_document(
     language: &str,
     assets: Vec<ImageAsset>,
 ) -> BookDocument {
-    let split_level = if ast
+    let bookmark_authoritative = has_authoritative_bookmarks(&ast.bookmarks, ast.page_count);
+    let split_level = if bookmark_authoritative {
+        // Every bookmark heading starts a new chapter so nav.xhtml mirrors the
+        // native PDF outline at all levels.
+        0u8
+    } else if ast
         .blocks
         .iter()
         .any(|b| matches!(b, SemanticBlock::Heading { level: 1, .. }))
@@ -62,7 +67,9 @@ pub fn ast_to_book_document(
                 page_idx: _,
             } => {
                 let level = (*level).clamp(1, 6);
-                if split_level != 0 && level == split_level {
+                let starts_chapter =
+                    bookmark_authoritative || (split_level != 0 && level == split_level);
+                if starts_chapter {
                     chapters.push(Chapter {
                         title: text.trim().to_string(),
                         level,
@@ -212,6 +219,7 @@ mod tests {
     fn sample_ast() -> DocumentAST {
         DocumentAST {
             page_count: 3,
+            bookmarks: Vec::new(),
             blocks: vec![
                 SemanticBlock::Heading {
                     level: 1,
@@ -313,6 +321,7 @@ mod tests {
     fn no_h1_falls_back_to_h2_chapter_splitting() {
         let ast = DocumentAST {
             page_count: 1,
+            bookmarks: Vec::new(),
             blocks: vec![
                 SemanticBlock::Heading {
                     level: 2,
@@ -344,6 +353,7 @@ mod tests {
     fn ast_without_headings_produces_single_fallback_chapter() {
         let ast = DocumentAST {
             page_count: 1,
+            bookmarks: Vec::new(),
             blocks: vec![SemanticBlock::Paragraph {
                 text: "只有正文。".into(),
                 kind: layout_ir::ParagraphKind::Prose,
@@ -360,6 +370,7 @@ mod tests {
         use layout_ir::{FootnoteItem, ParagraphKind};
         let ast = DocumentAST {
             page_count: 1,
+            bookmarks: Vec::new(),
             blocks: vec![
                 SemanticBlock::Heading {
                     level: 1,
@@ -437,5 +448,9 @@ mod tests {
         assert!(css.contains("blockquote.callout") && css.contains("aside.margin-note"), "{css}");
         assert!(css.contains(".footnote-ref") && css.contains(".footnotes"), "{css}");
         assert!(css.contains("table") && css.contains("th, td"), "{css}");
+        // Reader-compatible TOC layout without Flexbox; responsive images.
+        assert!(!css.contains("display: flex"), "{css}");
+        assert!(css.contains(".toc-entry") && css.contains("display: table"), "{css}");
+        assert!(css.contains("max-width: 100%") && css.contains("overflow-wrap"), "{css}");
     }
 }

@@ -228,7 +228,8 @@ fn measure_ink_ratio(page: &PdfPage) -> std::result::Result<f32, ()> {
         return Err(());
     }
     let mut ink = 0usize;
-    for px in rgba.chunks_exact(4).take(pixels) {
+    for i in 0..pixels {
+        let px = &rgba[i * 4..i * 4 + 4];
         // Treat fully transparent pixels as blank; otherwise compare on white.
         if px[3] > 0 && (px[0] < INK_PIXEL_THRESHOLD || px[1] < INK_PIXEL_THRESHOLD || px[2] < INK_PIXEL_THRESHOLD) {
             ink += 1;

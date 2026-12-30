@@ -55,7 +55,21 @@ pub fn combine_asts(runs: &[DocumentAST], page_count: usize) -> DocumentAST {
             blocks.push(block.clone());
         }
     }
-    DocumentAST { page_count, blocks }
+    let bookmarks = runs
+        .iter()
+        .flat_map(|r| r.bookmarks.iter().cloned())
+        .collect::<Vec<_>>();
+    let mut deduped: Vec<layout_ir::BookmarkEntry> = Vec::new();
+    for bm in bookmarks {
+        if !deduped.contains(&bm) {
+            deduped.push(bm);
+        }
+    }
+    DocumentAST {
+        page_count,
+        blocks,
+        bookmarks: deduped,
+    }
 }
 
 /// Write the Layout IR debug dump atomically (tmp → fsync → rename).
@@ -133,8 +147,9 @@ mod tests {
                 text: "Hello".into(),
                 kind: layout_ir::ParagraphKind::Prose,
             }],
+            bookmarks: Vec::new(),
         };
-        dump_layout_ir(&path, LayoutMode::Auto, &[page.clone()], &ast).unwrap();
+        dump_layout_ir(&path, LayoutMode::Auto, std::slice::from_ref(&page), &ast).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         let parsed: LayoutIrDump = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed.layout_mode, LayoutMode::Auto);

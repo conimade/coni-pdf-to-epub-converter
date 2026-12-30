@@ -145,8 +145,10 @@ fn convert_streams(tag: &str, streams: &[String], configure: impl FnOnce(&mut Co
     let pdf = dir.join("sample.pdf");
     std::fs::write(&pdf, build_pdf(streams)).unwrap();
     let out_dir = dir.join("out");
-    let mut config = ConversionConfig::default();
-    config.output_dir = Some(out_dir.to_string_lossy().into_owned());
+    let mut config = ConversionConfig {
+        output_dir: Some(out_dir.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
     configure(&mut config);
     let (tx, _rx) = crossbeam_channel::unbounded::<PipelineEvent>();
     let mut pipeline = ConversionPipeline::new(config, tx, CancellationToken::new());
@@ -342,11 +344,13 @@ fn golden_scanned_pdf_through_ocr_adapter_filters_margins() {
     // Blank vector pages, forced through OCR.
     std::fs::write(&pdf, build_pdf(&[String::new(), String::new()])).unwrap();
     let out_dir = dir.join("out");
-    let mut config = ConversionConfig::default();
-    config.output_dir = Some(out_dir.to_string_lossy().into_owned());
-    config.mode = ConversionMode::ForceOcr;
-    config.ocr_dpi = 72;
-    config.layout_mode = LayoutMode::Auto;
+    let config = ConversionConfig {
+        output_dir: Some(out_dir.to_string_lossy().into_owned()),
+        mode: ConversionMode::ForceOcr,
+        ocr_dpi: 72,
+        layout_mode: LayoutMode::Auto,
+        ..Default::default()
+    };
     let (tx, _rx) = crossbeam_channel::unbounded::<PipelineEvent>();
     let backend = GoldenScannedOcr {
         call: AtomicUsize::new(0),
@@ -443,7 +447,7 @@ fn synthetic_two_column_page(page_index: usize) -> PageIR {
         0.975,
         10.0,
     );
-    if page_index % 20 == 0 {
+    if page_index.is_multiple_of(20) {
         push_span(
             &mut elements,
             format!("Section {} Introduction", page_index / 20 + 1),
@@ -549,9 +553,9 @@ fn golden_v12_table_callout_and_footnotes_are_semantically_reconstructed() {
         span("1", (0.52, 0.27, 0.54, 0.284), 10.0),
         span("Beta", (0.12, 0.35, 0.2, 0.364), 10.0),
         span("2", (0.52, 0.35, 0.54, 0.364), 10.0),
-        // Shaded callout box.
-        span("Note: keep this together", (0.15, 0.52, 0.8, 0.535), 11.0),
-        span("inside the shaded box.", (0.15, 0.55, 0.8, 0.565), 11.0),
+        // Shaded callout box (90% of the 0.8-wide column).
+        span("Note: keep this together", (0.15, 0.52, 0.78, 0.535), 11.0),
+        span("inside the shaded box.", (0.15, 0.55, 0.78, 0.565), 11.0),
         // Footnote below the bottom rule.
         span("1 First footnote text that", (0.1, 0.82, 0.7, 0.83), 8.0),
         span("continues on the next line.", (0.12, 0.84, 0.7, 0.85), 8.0),
@@ -590,7 +594,7 @@ fn golden_v12_table_callout_and_footnotes_are_semantically_reconstructed() {
         orientation: LineOrientation::Horizontal,
     });
     page.fill_boxes.push(FillBox {
-        bbox: NormRect::new(0.10, 0.48, 0.90, 0.62),
+        bbox: NormRect::new(0.14, 0.48, 0.86, 0.62),
         has_border: true,
         is_shaded: true,
     });
@@ -638,9 +642,11 @@ fn golden_v12_debug_pages_and_code_line_numbers_end_to_end() {
     std::fs::write(&pdf, build_pdf(&[page])).unwrap();
     let out_dir = dir.join("out");
     let debug_dir = dir.join("debug");
-    let mut config = ConversionConfig::default();
-    config.output_dir = Some(out_dir.to_string_lossy().into_owned());
-    config.dump_debug_pages = Some(debug_dir.to_string_lossy().into_owned());
+    let config = ConversionConfig {
+        output_dir: Some(out_dir.to_string_lossy().into_owned()),
+        dump_debug_pages: Some(debug_dir.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
     let (tx, _rx) = crossbeam_channel::unbounded::<PipelineEvent>();
     let mut pipeline = ConversionPipeline::new(config, tx, CancellationToken::new());
     let outcome = pipeline.run_task("golden-v12", &pdf).unwrap();
@@ -661,6 +667,232 @@ fn golden_v12_debug_pages_and_code_line_numbers_end_to_end() {
     assert_eq!(decoded.width(), 800);
     assert!(decoded.height() > 200);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------- 7. V1.2.1
+
+fn v121_span(text: &str, x0: f32, y0: f32, x1: f32, y1: f32, fs: f32, bold: bool) -> RawElement {
+    RawElement::TextSpan(TextSpan {
+        text: text.to_string(),
+        bbox: NormRect::new(x0, y0, x1, y1),
+        font_size: fs,
+        is_bold: bold,
+        is_monospace: false,
+        font_name: "Times".into(),
+        source: ExtractSource::Vector,
+    })
+}
+
+#[test]
+fn golden_v121_native_bookmarks_are_the_authoritative_epub_toc() {
+    use core_pipeline::epub_writer::EpubWriter;
+    use core_pipeline::layout_bridge::ast_to_book_document;
+    use layout_ir::{reconstruct_pages_with_bookmarks, BookmarkEntry};
+
+    let make_page = |idx: usize| PageIR {
+        page_index: idx,
+        width_pt: 600.0,
+        height_pt: 800.0,
+        elements: vec![
+            // A large bold caption would have been a heading under the old
+            // font-size heuristic; bookmark mode must ignore it completely.
+            v121_span("Figure 1: Not a heading", 0.12, 0.10, 0.75, 0.13, 24.0, true),
+            v121_span(
+                "Regular body prose line that fills the column width for this book page.",
+                0.10,
+                0.20,
+                0.90,
+                0.215,
+                12.0,
+                false,
+            ),
+            v121_span(
+                "A second regular body prose line continues the page content cleanly.",
+                0.10,
+                0.24,
+                0.90,
+                0.255,
+                12.0,
+                false,
+            ),
+        ],
+        ..Default::default()
+    };
+    let pages: Vec<PageIR> = (0..3).map(make_page).collect();
+    let bookmarks = vec![
+        BookmarkEntry { title: "Chapter One".into(), level: 1, page_index: 0 },
+        BookmarkEntry { title: "Section 1.1".into(), level: 2, page_index: 0 },
+        BookmarkEntry { title: "Chapter Two".into(), level: 1, page_index: 1 },
+        BookmarkEntry { title: "Chapter Three".into(), level: 1, page_index: 2 },
+    ];
+    let layout = reconstruct_pages_with_bookmarks(&pages, layout_ir::LayoutMode::Auto, &bookmarks);
+    assert_eq!(layout.ast.bookmarks, bookmarks);
+    let headings: Vec<(u8, String, usize)> = layout
+        .ast
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            SemanticBlock::Heading { level, text, page_idx } => {
+                Some((*level, text.clone(), *page_idx))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        headings,
+        vec![
+            (1, "Chapter One".to_string(), 0),
+            (2, "Section 1.1".to_string(), 0),
+            (1, "Chapter Two".to_string(), 1),
+            (1, "Chapter Three".to_string(), 2),
+        ]
+    );
+    assert!(
+        headings.iter().all(|(_, t, _)| !t.contains("Figure 1")),
+        "heuristic caption leaked into bookmarks TOC: {headings:?}"
+    );
+
+    let doc = ast_to_book_document(&layout.ast, "Bookmarks Book", "en", Vec::new());
+    assert_eq!(doc.chapters.len(), 4, "{:?}", doc.chapters.iter().map(|c| &c.title).collect::<Vec<_>>());
+    assert_eq!(doc.chapters[0].title, "Chapter One");
+    assert_eq!(doc.chapters[1].title, "Section 1.1");
+    assert_eq!(doc.chapters[1].level, 2);
+    assert_eq!(doc.chapters[2].title, "Chapter Two");
+    assert_eq!(doc.chapters[3].title, "Chapter Three");
+
+    let bytes = EpubWriter::new().write_to_bytes(&doc).unwrap();
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+    let mut nav = String::new();
+    archive.by_name("OEBPS/nav.xhtml").unwrap().read_to_string(&mut nav).unwrap();
+    for title in ["Chapter One", "Section 1.1", "Chapter Two", "Chapter Three"] {
+        assert!(nav.contains(title), "nav missing bookmark {title}: {nav}");
+    }
+    assert!(!nav.contains("Figure 1"), "heuristic caption in nav: {nav}");
+    // Nested bookmark level produces a nested <ol> in nav.xhtml.
+    assert!(nav.matches("<ol>").count() >= 2, "{nav}");
+}
+
+#[test]
+fn golden_v121_single_column_book_is_not_mis_split_by_centered_lines() {
+    use layout_ir::BookLayoutProfiler;
+
+    let mut pages = Vec::new();
+    for i in 0..4 {
+        let mut elements = Vec::new();
+        for row in 0..5 {
+            let y = 0.12 + row as f32 * 0.04;
+            elements.push(v121_span(
+                "A full width single column prose line that reaches both margins of the page.",
+                0.10,
+                y,
+                0.90,
+                y + 0.015,
+                12.0,
+                false,
+            ));
+        }
+        pages.push(PageIR {
+            page_index: i,
+            width_pt: 600.0,
+            height_pt: 800.0,
+            elements,
+            ..Default::default()
+        });
+    }
+    // A centered dedication-like page whose lines alternate left/right of the
+    // page midline. A local XY-cut would split it; the whole book must lock.
+    let mut centered = Vec::new();
+    for (row, label) in ["line zero", "line one", "line two", "line three"]
+        .iter()
+        .enumerate()
+    {
+        let y = 0.18 + row as f32 * 0.05;
+        let (x0, x1) = if row % 2 == 0 { (0.14, 0.44) } else { (0.56, 0.86) };
+        centered.push(v121_span(label, x0, y, x1, y + 0.015, 12.0, false));
+    }
+    pages.push(PageIR {
+        page_index: 4,
+        width_pt: 600.0,
+        height_pt: 800.0,
+        elements: centered,
+        ..Default::default()
+    });
+
+    let model = BookLayoutProfiler::analyze(&pages);
+    assert!(model.single_column_lock, "single-column book must lock: {model:?}");
+    let layout = reconstruct_pages(&pages, layout_ir::LayoutMode::Auto);
+    let joined: String = layout
+        .ast
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            SemanticBlock::Paragraph { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let positions: Vec<usize> = ["line zero", "line one", "line two", "line three"]
+        .iter()
+        .map(|needle| joined.find(needle).unwrap_or_else(|| panic!("missing {needle}: {joined}")))
+        .collect();
+    assert!(
+        positions.windows(2).all(|w| w[0] < w[1]),
+        "centered page reading order broken: {positions:?} in {joined}"
+    );
+}
+
+#[test]
+fn golden_v121_justified_prose_never_becomes_a_borderless_table() {
+    let elements = vec![
+        v121_span(
+            "Normal body prose introduces the suspicious justified block below.",
+            0.10,
+            0.08,
+            0.90,
+            0.095,
+            12.0,
+            false,
+        ),
+        // Four rows of wide-gap aligned fragments, which the old whitespace
+        // heuristic turned into an unwired table.
+        v121_span("The quick brown fox", 0.10, 0.24, 0.37, 0.252, 12.0, false),
+        v121_span("jumps over the lazy dog", 0.50, 0.24, 0.90, 0.252, 12.0, false),
+        v121_span("broad justified spacing", 0.10, 0.30, 0.37, 0.312, 12.0, false),
+        v121_span("between every single word", 0.50, 0.30, 0.90, 0.312, 12.0, false),
+        v121_span("because the typesetter", 0.10, 0.36, 0.37, 0.372, 12.0, false),
+        v121_span("stretched all interword gaps", 0.50, 0.36, 0.90, 0.372, 12.0, false),
+        v121_span("until the paragraph touches", 0.10, 0.42, 0.37, 0.432, 12.0, false),
+        v121_span("both margins exactly.", 0.50, 0.42, 0.90, 0.432, 12.0, false),
+    ];
+    let page = PageIR {
+        page_index: 0,
+        width_pt: 600.0,
+        height_pt: 800.0,
+        elements,
+        ..Default::default()
+    };
+    let layout = reconstruct_pages(&[page], layout_ir::LayoutMode::Auto);
+    assert!(
+        !layout
+            .ast
+            .blocks
+            .iter()
+            .any(|b| matches!(b, SemanticBlock::Table { .. })),
+        "justified prose became a table: {:?}",
+        layout.ast.blocks
+    );
+    let text: String = layout
+        .ast
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            SemanticBlock::Paragraph { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(text.contains("quick brown fox"), "{text}");
+    assert!(text.contains("both margins"), "{text}");
 }
 
 #[test]

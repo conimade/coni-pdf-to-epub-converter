@@ -252,8 +252,17 @@ fn sort_owned_spans(
     match mode {
         LayoutMode::Single => {
             sort_single_column(&mut lines, page_rect);
+            let (min_x, max_x) = lines
+                .iter()
+                .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), l| {
+                    (lo.min(l.bbox.x0), hi.max(l.bbox.x1))
+                });
+            let left = if min_x.is_finite() { min_x } else { 0.0 };
+            let right = if max_x.is_finite() { max_x } else { 1.0 };
             for line in &mut lines {
                 line.column_id = 0;
+                line.column_left = left.min(line.bbox.x0);
+                line.column_right = right.max(line.bbox.x1);
             }
         }
         LayoutMode::Auto | LayoutMode::Double => {
@@ -732,6 +741,30 @@ fn xy_cut(
 
     let line_height = median_line_height(lines);
 
+    // 0. Two-column pages: split around cross-column spanning elements first
+    // (full-width title / chart caption / banner), along their Y boundaries.
+    // Pure two-column bands below/above are then split by the vertical gutter.
+    if mode != LayoutMode::Single {
+        let candidate_gutter = forced_gutter
+            .filter(|gx| *gx >= rect.x0 && *gx <= rect.x1)
+            .or_else(|| gutter_prior.filter(|gx| *gx >= rect.x0 && *gx <= rect.x1))
+            .or_else(|| find_vertical_gutter_with_prior(lines, rect, gutter_prior));
+        if let Some(gutter_x) = candidate_gutter {
+            if split_around_spanning_line(
+                lines,
+                rect,
+                next_col,
+                out,
+                mode,
+                gutter_x,
+                forced_gutter,
+                gutter_prior,
+            ) {
+                return;
+            }
+        }
+    }
+
     // 1. Vertical gutter split in the center region (auto/double modes).
     if mode != LayoutMode::Single {
         let gutter = forced_gutter.filter(|gx| *gx >= rect.x0 && *gx <= rect.x1).or_else(|| {
@@ -892,6 +925,95 @@ fn xy_cut(
     finish_leaf(lines, rect, next_col, out);
 }
 
+/// If the band contains a line that visibly crosses `gutter_x`, split the
+/// band horizontally along that spanning element's top/bottom bounds, process
+/// the spanning band as single-column, and recurse for the two-column bands
+/// above and below. Returns true when a split was performed.
+#[allow(clippy::too_many_arguments)]
+fn split_around_spanning_line(
+    lines: &mut Vec<PhysicalLine>,
+    rect: NormRect,
+    next_col: &mut usize,
+    out: &mut Vec<PhysicalLine>,
+    mode: LayoutMode,
+    gutter_x: f32,
+    forced_gutter: Option<f32>,
+    gutter_prior: Option<f32>,
+) -> bool {
+    let spanner = lines
+        .iter()
+        .filter(|l| {
+            l.bbox.x0 < gutter_x - 0.01
+                && l.bbox.x1 > gutter_x + 0.01
+                && l.bbox.width() >= rect.width() * 0.45
+        })
+        .max_by(|a, b| {
+            a.bbox
+                .width()
+                .partial_cmp(&b.bbox.width())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    let Some(spanner) = spanner else {
+        return false;
+    };
+    let sy0 = spanner.bbox.y0;
+    let sy1 = spanner.bbox.y1;
+    let total = lines.len();
+    let mut before: Vec<PhysicalLine> = Vec::new();
+    let mut mid: Vec<PhysicalLine> = Vec::new();
+    let mut after: Vec<PhysicalLine> = Vec::new();
+    for l in lines.drain(..) {
+        if l.bbox.y1 <= sy0 + 0.004 {
+            before.push(l);
+        } else if l.bbox.y0 >= sy1 - 0.004 {
+            after.push(l);
+        } else {
+            mid.push(l);
+        }
+    }
+    if mid.len() == total {
+        *lines = mid;
+        return false;
+    }
+    if !before.is_empty() {
+        let top_rect = rect_with_y(rect, rect.y0, sy0.max(rect.y0));
+        xy_cut(
+            &mut before,
+            top_rect,
+            next_col,
+            out,
+            mode,
+            forced_gutter,
+            gutter_prior,
+        );
+    }
+    if !mid.is_empty() {
+        let mid_rect = rect_with_y(rect, sy0.max(rect.y0), sy1.min(rect.y1));
+        xy_cut(
+            &mut mid,
+            mid_rect,
+            next_col,
+            out,
+            LayoutMode::Single,
+            None,
+            None,
+        );
+    }
+    if !after.is_empty() {
+        let bottom_rect = rect_with_y(rect, sy1.min(rect.y1), rect.y1);
+        xy_cut(
+            &mut after,
+            bottom_rect,
+            next_col,
+            out,
+            mode,
+            forced_gutter,
+            gutter_prior,
+        );
+    }
+    true
+}
+
 fn finish_leaf(
     lines: &mut Vec<PhysicalLine>,
     rect: NormRect,
@@ -915,7 +1037,7 @@ fn finish_leaf(
         l.column_left = left.min(l.bbox.x0);
         l.column_right = right.max(l.bbox.x1);
     }
-    out.extend(lines.drain(..));
+    out.append(lines);
 }
 
 fn rect_with_x(rect: NormRect, x0: f32, x1: f32) -> NormRect {
@@ -1150,6 +1272,43 @@ mod tests {
         }
         let lines = page_text_lines(&page_with(spans), LayoutMode::Auto);
         assert_eq!(lines, vec!["Full Width Title", "L1", "L2", "L3", "R1", "R2", "R3"]);
+    }
+
+    #[test]
+    fn mid_page_cross_column_banner_splits_horizontally_before_columns() {
+        let mut spans = vec![
+            sp("Upper left one", 0.08, 0.20, 0.46, 0.22),
+            sp("Upper left two", 0.08, 0.24, 0.46, 0.26),
+            sp("Upper right one", 0.54, 0.20, 0.92, 0.22),
+            sp("Upper right two", 0.54, 0.24, 0.92, 0.26),
+            sp("Lower left one", 0.08, 0.52, 0.46, 0.54),
+            sp("Lower right one", 0.54, 0.52, 0.92, 0.54),
+        ];
+        // Full-width banner crossing the gutter in the middle of the page.
+        spans.push(sp(
+            "Across-column banner spanning both text columns",
+            0.08,
+            0.38,
+            0.92,
+            0.41,
+        ));
+        let page = page_with(spans);
+        let lines = sort_page(&page, LayoutMode::Auto);
+        let pos = |needle: &str| {
+            lines
+                .iter()
+                .position(|l| l.text.contains(needle))
+                .unwrap_or_else(|| panic!("missing {needle}: {:?}", lines.iter().map(|l| &l.text).collect::<Vec<_>>()))
+        };
+        let ul1 = pos("Upper left one");
+        let ul2 = pos("Upper left two");
+        let ur1 = pos("Upper right one");
+        let banner = pos("Across-column banner");
+        let ll1 = pos("Lower left one");
+        let lr1 = pos("Lower right one");
+        assert!(ul1 < ul2 && ul2 < ur1, "upper left column then right column");
+        assert!(ur1 < banner, "upper columns before banner");
+        assert!(banner < ll1 && ll1 < lr1, "banner before lower columns");
     }
 
     #[test]
