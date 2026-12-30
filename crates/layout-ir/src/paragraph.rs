@@ -349,10 +349,17 @@ pub fn parse_toc_line(text: &str) -> Option<(String, String)> {
     if suffix.is_empty() {
         return None;
     }
-    let label: String = suffix
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
+    let label: String = if suffix.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        suffix
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect()
+    } else {
+        suffix
+            .chars()
+            .take_while(|c| matches!(c, 'I' | 'V' | 'X' | 'L' | 'C' | 'i' | 'v' | 'x' | 'l' | 'c'))
+            .collect()
+    };
     if label.is_empty() {
         return None;
     }

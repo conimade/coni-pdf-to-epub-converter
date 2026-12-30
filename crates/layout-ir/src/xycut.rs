@@ -248,6 +248,12 @@ fn sort_owned_spans(
     if lines.is_empty() {
         return lines;
     }
+    // Leaderless printed TOC pages: pair left-zone titles with right-zone page
+    // numbers by vertical center before generic XY-cut can misorder a slightly
+    // offset page number ahead of the next row's title.
+    if mode != LayoutMode::Raw && normalize_leaderless_toc_page(&mut lines, page_width) {
+        return lines;
+    }
     let page_rect = NormRect::unit();
     match mode {
         LayoutMode::Single => {
@@ -296,6 +302,236 @@ fn sort_owned_spans(
     }
     let _ = page_width;
     lines
+}
+
+fn is_toc_page_label_text(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() || t.len() > 4 {
+        return false;
+    }
+    if t.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    t.chars()
+        .all(|c| matches!(c, 'I' | 'V' | 'X' | 'L' | 'C'))
+}
+
+fn is_toc_title_text(text: &str) -> bool {
+    let t = text.trim();
+    if t.chars().count() < 2 {
+        return false;
+    }
+    // Reject lines that are only leaders / punctuation.
+    t.chars().any(|c| c.is_alphanumeric())
+}
+
+fn combine_toc_left_row(group: &[&PhysicalLine]) -> PhysicalLine {
+    let mut sorted: Vec<&PhysicalLine> = group.to_vec();
+    sorted.sort_by(|a, b| {
+        a.bbox
+            .x0
+            .partial_cmp(&b.bbox.x0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut bbox = sorted[0].bbox;
+    let mut text = String::new();
+    let mut font_weighted = 0.0f32;
+    let mut char_count = 0usize;
+    let mut bold_chars = 0usize;
+    let mut mono_chars = 0usize;
+    let mut font_name = String::new();
+    let mut source = sorted[0].source;
+    for line in sorted {
+        bbox = bbox.union(&line.bbox);
+        let t = line.text.trim();
+        if !t.is_empty() {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(t);
+        }
+        let n = line.text.trim().chars().count().max(1);
+        char_count += n;
+        font_weighted += line.font_size * n as f32;
+        if line.is_bold {
+            bold_chars += n;
+        }
+        if line.is_monospace {
+            mono_chars += n;
+        }
+        if font_name.is_empty() && !line.font_name.is_empty() {
+            font_name = line.font_name.clone();
+        }
+        if line.source == ExtractSource::Ocr {
+            source = ExtractSource::Ocr;
+        }
+    }
+    PhysicalLine {
+        text: text.trim().to_string(),
+        bbox,
+        font_size: if char_count > 0 {
+            font_weighted / char_count as f32
+        } else {
+            12.0
+        },
+        is_bold: char_count > 0 && bold_chars * 2 > char_count,
+        is_monospace: char_count > 0 && mono_chars * 2 > char_count,
+        font_name,
+        source,
+        char_count,
+        column_id: 0,
+        column_left: bbox.x0,
+        column_right: bbox.x1,
+        has_wide_gap: false,
+        is_footnote: false,
+        is_margin_note: false,
+    }
+}
+
+/// Detect a leaderless printed TOC page and pair each left-zone title with the
+/// nearest right-zone page number by vertical center. On success, replaces
+/// `lines` with normalized `title ... page` rows in strict top-to-bottom order.
+fn normalize_leaderless_toc_page(lines: &mut Vec<PhysicalLine>, page_width: f32) -> bool {
+    let line_height = median_line_height(lines).max(1e-4);
+    let mut left_lines: Vec<&PhysicalLine> = lines
+        .iter()
+        .filter(|l| l.bbox.x0 < 0.75 && is_toc_title_text(&l.text))
+        .collect();
+    let rights: Vec<&PhysicalLine> = lines
+        .iter()
+        .filter(|l| l.bbox.x0 >= 0.75 && is_toc_page_label_text(&l.text))
+        .collect();
+    if left_lines.len() < 8 || rights.len() < 8 {
+        return false;
+    }
+    left_lines.sort_by(|a, b| {
+        a.bbox
+            .center_y()
+            .partial_cmp(&b.bbox.center_y())
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                a.bbox
+                    .x0
+                    .partial_cmp(&b.bbox.x0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+    // Group left-zone fragments on the same visual row (e.g. isolated chapter
+    // number + title) into one logical title row.
+    let mut groups: Vec<Vec<&PhysicalLine>> = Vec::new();
+    for line in left_lines {
+        let same_row = groups.last().is_some_and(|g| {
+            let cy = g.iter().map(|l| l.bbox.center_y()).sum::<f32>() / g.len() as f32;
+            (cy - line.bbox.center_y()).abs() < 0.55 * line_height
+        });
+        if same_row {
+            groups.last_mut().unwrap().push(line);
+        } else {
+            groups.push(vec![line]);
+        }
+    }
+    let left_rows: Vec<PhysicalLine> = groups
+        .iter()
+        .map(|g| combine_toc_left_row(g))
+        .collect();
+
+    let mut used_right = vec![false; rights.len()];
+    let mut pairs: Vec<(PhysicalLine, usize)> = Vec::new();
+    let mut unpaired_left: Vec<PhysicalLine> = Vec::new();
+    for row in left_rows {
+        let mut best: Option<(usize, f32)> = None;
+        for (ri, right) in rights.iter().enumerate() {
+            if used_right[ri] {
+                continue;
+            }
+            let diff = (row.bbox.center_y() - right.bbox.center_y()).abs();
+            if diff < 0.6 * line_height && best.is_none_or(|(_, d)| diff < d) {
+                best = Some((ri, diff));
+            }
+        }
+        if let Some((ri, _)) = best {
+            let right = rights[ri];
+            let font_norm = if page_width > 1.0 {
+                row.font_size / page_width
+            } else {
+                row.bbox.height().max(1e-4)
+            };
+            let gap = right.bbox.x0 - row.bbox.x1;
+            if gap >= 2.0 * font_norm {
+                used_right[ri] = true;
+                pairs.push((row, ri));
+                continue;
+            }
+        }
+        unpaired_left.push(row);
+    }
+    if pairs.len() < 8 {
+        return false;
+    }
+    // Right page numbers must share a consistent right edge.
+    let count = pairs.len() as f32;
+    let mean_x1: f32 = pairs.iter().map(|(_, ri)| rights[*ri].bbox.x1).sum::<f32>() / count;
+    let variance: f32 = pairs
+        .iter()
+        .map(|(_, ri)| {
+            let d = rights[*ri].bbox.x1 - mean_x1;
+            d * d
+        })
+        .sum::<f32>()
+        / count;
+    if variance.sqrt() >= 0.015 {
+        return false;
+    }
+
+    let mut out: Vec<(f32, f32, PhysicalLine)> = Vec::new();
+    for (left, ri) in pairs {
+        let right = rights[ri];
+        let bbox = left.bbox.union(&right.bbox);
+        let source = if right.source == ExtractSource::Ocr {
+            ExtractSource::Ocr
+        } else {
+            left.source
+        };
+        let combined = PhysicalLine {
+            text: format!("{} ... {}", left.text.trim(), right.text.trim()),
+            bbox,
+            font_size: left.font_size,
+            is_bold: left.is_bold,
+            is_monospace: left.is_monospace,
+            font_name: left.font_name.clone(),
+            source,
+            char_count: left.char_count + right.char_count,
+            column_id: 0,
+            column_left: bbox.x0,
+            column_right: bbox.x1,
+            has_wide_gap: false,
+            is_footnote: false,
+            is_margin_note: false,
+        };
+        out.push((combined.bbox.center_y(), combined.bbox.x0, combined));
+    }
+    for row in unpaired_left {
+        out.push((row.bbox.center_y(), row.bbox.x0, row));
+    }
+    for (ri, right) in rights.iter().enumerate() {
+        if !used_right[ri] {
+            out.push((right.bbox.center_y(), right.bbox.x0, (*right).clone()));
+        }
+    }
+    for line in lines.iter() {
+        let is_left = line.bbox.x0 < 0.75 && is_toc_title_text(&line.text);
+        let is_right = line.bbox.x0 >= 0.75 && is_toc_page_label_text(&line.text);
+        if !is_left && !is_right {
+            out.push((line.bbox.center_y(), line.bbox.x0, line.clone()));
+        }
+    }
+    out.sort_by(|a, b| {
+        a.0.partial_cmp(&b.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    *lines = out.into_iter().map(|(_, _, l)| l).collect();
+    true
 }
 
 /// Merge drop-cap spans into the first body line to their right.
@@ -1434,6 +1670,40 @@ mod tests {
         assert_eq!(lines.len(), 3, "{lines:?}");
         assert!(lines[0].text.starts_with("The quick"), "{lines:?}");
         assert!(lines[0].font_size < 12.0 * 1.25, "{lines:?}");
+    }
+
+    #[test]
+    fn t702_leaderless_toc_page_pairs_right_page_numbers_by_center() {
+        let mut spans = Vec::new();
+        for i in 0..8 {
+            let y = 0.12 + i as f32 * 0.035;
+            spans.push(sp(
+                &format!("18.{} Network layer topic", i + 1),
+                0.10,
+                y,
+                0.55,
+                y + 0.016,
+            ));
+            // Page numbers sit slightly lower than the title baseline and
+            // right-align to the same edge.
+            let x1 = 0.90 + (i % 2) as f32 * 0.001;
+            spans.push(sp(
+                &format!("{}", 700 + i),
+                0.82,
+                y + 0.004,
+                x1,
+                y + 0.020,
+            ));
+        }
+        let lines = page_text_lines(&page_with(spans), LayoutMode::Auto);
+        assert_eq!(lines.len(), 8, "{lines:?}");
+        for (i, line) in lines.iter().enumerate() {
+            assert!(
+                line.starts_with(&format!("18.{} Network layer topic", i + 1)),
+                "row {i} out of order: {lines:?}"
+            );
+            assert!(line.ends_with(&format!("{}", 700 + i)), "{lines:?}");
+        }
     }
 
     #[test]

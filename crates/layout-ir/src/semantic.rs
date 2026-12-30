@@ -1285,6 +1285,49 @@ mod tests {
     }
 
     #[test]
+    fn t702_leaderless_printed_toc_builds_ordered_toc_entries() {
+        let mut elements = Vec::new();
+        for i in 0..8 {
+            let y = 0.12 + i as f32 * 0.035;
+            elements.push(RawElement::TextSpan(span(
+                &format!("18.{} Network layer topic", i + 1),
+                (0.10, y, 0.55, y + 16.0 / 800.0),
+                12.0,
+                false,
+            )));
+            elements.push(RawElement::TextSpan(span(
+                &format!("{}", 705 + i),
+                (0.82, y + 4.0 / 800.0, 0.90, y + 20.0 / 800.0),
+                12.0,
+                false,
+            )));
+        }
+        let page = PageIR {
+            page_index: 0,
+            width_pt: 600.0,
+            height_pt: 800.0,
+            elements,
+            ..Default::default()
+        };
+        let ast = reconstruct_pages(&[page], LayoutMode::Auto).ast;
+        let entries: Vec<(String, String)> = ast
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                SemanticBlock::TocEntry {
+                    title, page_label, ..
+                } => Some((title.clone(), page_label.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(entries.len(), 8, "{:?}", ast.blocks);
+        for (i, (title, label)) in entries.iter().enumerate() {
+            assert_eq!(title, &format!("18.{} Network layer topic", i + 1));
+            assert_eq!(label, &format!("{}", 705 + i));
+        }
+    }
+
+    #[test]
     fn technical_sample_preserves_code_indentation_and_maps_semantics() {
         // Page is 600x800pt; 12pt body => line height 0.015. 10pt monospace
         // code line: height 0.0125, char advance 0.6*10/600 = 0.01.
