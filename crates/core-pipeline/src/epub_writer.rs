@@ -97,7 +97,7 @@ impl EpubWriter {
         let mut chapter_docs: Vec<(String, String)> = Vec::with_capacity(chapters.len());
         for (idx, chapter) in chapters.iter().enumerate() {
             let file_name = format!("chapter-{:04}.xhtml", idx + 1);
-            let xhtml = render_chapter_xhtml(chapter, idx == 0, &language, &assets);
+            let xhtml = render_chapter_xhtml(chapter, idx == 0, &language, &assets, &chapters);
             chapter_docs.push((file_name, xhtml));
         }
 
@@ -431,11 +431,96 @@ fn derive_identifier(title: &str, chapters: &[Chapter]) -> String {
     )
 }
 
+/// Normalize a TOC entry or chapter title for link matching: strip leader
+/// runs, leading chapter/section numbers and tabs/spaces, fold case.
+fn normalize_toc_match_title(text: &str) -> String {
+    let cleaned = strip_toc_leaders(text);
+    let mut kept: Vec<&str> = Vec::new();
+    let mut skipping = true;
+    for token in cleaned.split_whitespace() {
+        if skipping {
+            let lower = token.to_ascii_lowercase();
+            let trimmed = token.trim_matches(|c: char| matches!(c, '.' | ':' | '、' | '。'));
+            let is_digits = !trimmed.is_empty()
+                && trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c == '.')
+                && trimmed.chars().any(|c| c.is_ascii_digit());
+            let is_roman = !trimmed.is_empty()
+                && trimmed.len() <= 5
+                && trimmed
+                    .chars()
+                    .all(|c| matches!(c, 'I' | 'V' | 'X' | 'L' | 'C'));
+            let is_word_prefix = matches!(lower.as_str(), "chapter" | "part" | "section");
+            let is_cn_prefix = token.starts_with('第')
+                && token.chars().any(|c| c.is_ascii_digit())
+                && token.chars().all(|c| {
+                    c == '第' || c == '章' || c == '节' || c.is_ascii_digit()
+                });
+            if is_digits || is_roman || is_word_prefix || is_cn_prefix || trimmed.is_empty() {
+                continue;
+            }
+            skipping = false;
+        }
+        kept.push(token);
+    }
+    kept.join(" ").to_lowercase()
+}
+
+fn chapter_link_targets(chapters: &[Chapter]) -> Vec<(String, String)> {
+    let mut targets: Vec<(String, String)> = Vec::new();
+    for (idx, chapter) in chapters.iter().enumerate() {
+        let href = format!("chapter-{:04}.xhtml", idx + 1);
+        let mut add = |title: &str| {
+            let norm = normalize_toc_match_title(title);
+            if !norm.is_empty() && !targets.iter().any(|(t, h)| *t == norm && *h == href) {
+                targets.push((norm, href.clone()));
+            }
+        };
+        add(&chapter.title);
+        for block in &chapter.blocks {
+            if let ContentBlock::Heading { text, .. } = block {
+                add(text);
+            }
+        }
+    }
+    targets
+}
+
+fn resolve_toc_link(title: &str, targets: &[(String, String)]) -> Option<String> {
+    let norm = normalize_toc_match_title(title);
+    if norm.is_empty() {
+        return None;
+    }
+    if let Some((_, href)) = targets.iter().find(|(t, _)| *t == norm) {
+        return Some(href.clone());
+    }
+    let mut best: Option<(usize, &str)> = None;
+    for (target, href) in targets {
+        let shorter_len = norm.chars().count().min(target.chars().count());
+        if shorter_len < 2 {
+            continue;
+        }
+        if target.starts_with(&norm) || norm.starts_with(target.as_str()) {
+            let common = norm
+                .chars()
+                .zip(target.chars())
+                .take_while(|(a, b)| a == b)
+                .count();
+            if best.is_none_or(|(n, _)| common > n) {
+                best = Some((common, href));
+            }
+        }
+    }
+    best.map(|(_, href)| href.to_string())
+}
+
 fn render_chapter_xhtml(
     chapter: &Chapter,
     is_first: bool,
     language: &str,
     assets: &[AssetSlot],
+    chapters: &[Chapter],
 ) -> String {
     let lang = escape_xml(language);
     let chapter_title = if chapter.title.trim().is_empty() {
@@ -448,6 +533,15 @@ fn render_chapter_xhtml(
         chapter.title.trim().to_string()
     };
 
+    let link_targets = if chapter
+        .blocks
+        .iter()
+        .any(|b| matches!(b, ContentBlock::TocEntry { .. }))
+    {
+        chapter_link_targets(chapters)
+    } else {
+        Vec::new()
+    };
     let mut body = String::new();
     let mut skipped_duplicate_heading = false;
     // A chapter made up solely of full-page images (cover / title page /
@@ -553,15 +647,17 @@ fn render_chapter_xhtml(
             } => {
                 let clean_title = strip_toc_leaders(title);
                 let clean_label = strip_toc_leaders(page_label);
-                let title_html = if let Some(target) = target_chapter
+                let explicit_target = target_chapter
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                {
-                    let href = target.to_string();
+                    .map(str::to_string);
+                let resolved_target = explicit_target
+                    .or_else(|| resolve_toc_link(&clean_title, &link_targets));
+                let title_html = if let Some(target) = resolved_target {
                     format!(
                         "<a href=\"{}\">{}</a>",
-                        escape_xml(&href),
+                        escape_xml(&target),
                         escape_xml(&clean_title)
                     )
                 } else {

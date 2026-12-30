@@ -895,6 +895,199 @@ fn golden_v121_justified_prose_never_becomes_a_borderless_table() {
     assert!(text.contains("both margins"), "{text}");
 }
 
+// ---------------------------------------------------------------- 8. V1.2.2
+
+fn epub_chapters_from_bytes(bytes: &[u8]) -> Vec<(String, String)> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes.to_vec())).unwrap();
+    let mut out = Vec::new();
+    for i in 0..archive.len() {
+        let mut f = archive.by_index(i).unwrap();
+        let name = f.name().to_string();
+        if name.starts_with("OEBPS/text/chapter-") && name.ends_with(".xhtml") {
+            let mut buf = String::new();
+            f.read_to_string(&mut buf).unwrap();
+            out.push((name, buf));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+#[test]
+fn golden_v122_t701_same_page_chapter_number_heading_is_merged() {
+    use core_pipeline::epub_writer::EpubWriter;
+    use core_pipeline::layout_bridge::ast_to_book_document;
+    use layout_ir::{reconstruct_pages_with_bookmarks, BookmarkEntry};
+
+    let pages: Vec<PageIR> = (0..3)
+        .map(|idx| PageIR {
+            page_index: idx,
+            width_pt: 600.0,
+            height_pt: 800.0,
+            elements: vec![v121_span(
+                "Regular body prose line that fills the column width for this book page.",
+                0.10,
+                0.20,
+                0.90,
+                0.215,
+                12.0,
+                false,
+            )],
+            ..Default::default()
+        })
+        .collect();
+    let bookmarks = vec![
+        BookmarkEntry { title: "Chapter One".into(), level: 1, page_index: 0 },
+        BookmarkEntry { title: "10".into(), level: 2, page_index: 1 },
+        BookmarkEntry { title: "TCP TIMERS".into(), level: 1, page_index: 1 },
+        BookmarkEntry { title: "Chapter Two".into(), level: 1, page_index: 2 },
+    ];
+    let layout = reconstruct_pages_with_bookmarks(&pages, layout_ir::LayoutMode::Auto, &bookmarks);
+    let headings: Vec<String> = layout
+        .ast
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            SemanticBlock::Heading { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(headings, vec!["Chapter One", "10 TCP TIMERS", "Chapter Two"]);
+    assert!(headings.iter().all(|h| h.trim() != "10"), "{headings:?}");
+    let doc = ast_to_book_document(&layout.ast, "TCP Book", "en", Vec::new());
+    assert_eq!(doc.chapters.len(), 3, "{:?}", doc.chapters.iter().map(|c| &c.title).collect::<Vec<_>>());
+    assert_eq!(doc.chapters[1].title, "10 TCP TIMERS");
+    let bytes = EpubWriter::new().write_to_bytes(&doc).unwrap();
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+    let mut nav = String::new();
+    archive.by_name("OEBPS/nav.xhtml").unwrap().read_to_string(&mut nav).unwrap();
+    assert!(nav.contains("10 TCP TIMERS"), "{nav}");
+    assert!(!nav.contains(">10</a>"), "isolated number in nav: {nav}");
+}
+
+#[test]
+fn golden_v122_t702_leaderless_toc_entries_never_invert_page_numbers() {
+    use core_pipeline::epub_writer::EpubWriter;
+    use core_pipeline::layout_bridge::ast_to_book_document;
+
+    let mut elements = Vec::new();
+    for i in 0..8 {
+        let y = 0.12 + i as f32 * 0.035;
+        elements.push(v121_span(
+            &format!("18.{} Network layer topic", i + 1),
+            0.10,
+            y,
+            0.55,
+            y + 16.0 / 800.0,
+            12.0,
+            false,
+        ));
+        elements.push(v121_span(
+            &format!("{}", 705 + i),
+            0.82,
+            y + 4.0 / 800.0,
+            0.90,
+            y + 20.0 / 800.0,
+            12.0,
+            false,
+        ));
+    }
+    let page = PageIR {
+        page_index: 0,
+        width_pt: 600.0,
+        height_pt: 800.0,
+        elements,
+        ..Default::default()
+    };
+    let ast = reconstruct_pages(&[page], layout_ir::LayoutMode::Auto).ast;
+    let entries: Vec<(String, String)> = ast
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            SemanticBlock::TocEntry { title, page_label, .. } => {
+                Some((title.clone(), page_label.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(entries.len(), 8, "{:?}", ast.blocks);
+    let doc = ast_to_book_document(&ast, "Leaderless TOC", "en", Vec::new());
+    let bytes = EpubWriter::new().write_to_bytes(&doc).unwrap();
+    let chapters = epub_chapters_from_bytes(&bytes);
+    let html = &chapters[0].1;
+    assert_eq!(html.matches("<p class=\"toc-entry\">").count(), 8, "{html}");
+    for (i, (title, label)) in entries.iter().enumerate() {
+        assert_eq!(title, &format!("18.{} Network layer topic", i + 1));
+        assert_eq!(label, &format!("{}", 705 + i));
+        let expected = format!(
+            "<p class=\"toc-entry\"><span class=\"toc-title\">{}</span><span class=\"toc-page\">{}</span></p>",
+            title, label
+        );
+        assert!(html.contains(&expected), "missing aligned row {expected}: {html}");
+    }
+    assert!(
+        !html.contains("toc-page\">705</span><span class=\"toc-title\">"),
+        "page number inverted before title: {html}"
+    );
+}
+
+#[test]
+fn golden_v122_print_toc_entries_link_to_matching_chapter_files() {
+    use core_pipeline::epub_writer::EpubWriter;
+    use core_pipeline::layout_bridge::ast_to_book_document;
+    use layout_ir::{DocumentAST, ParagraphKind};
+
+    let ast = DocumentAST {
+        page_count: 2,
+        bookmarks: Vec::new(),
+        blocks: vec![
+            SemanticBlock::Heading {
+                level: 1,
+                text: "10 TCP TIMERS".into(),
+                page_idx: 0,
+            },
+            SemanticBlock::Paragraph {
+                text: "Timer chapter body.".into(),
+                kind: ParagraphKind::Prose,
+            },
+            SemanticBlock::TocEntry {
+                title: "TCP TIMERS".into(),
+                page_label: "10".into(),
+                target_chapter: None,
+            },
+            SemanticBlock::Heading {
+                level: 1,
+                text: "2 Memory".into(),
+                page_idx: 1,
+            },
+            SemanticBlock::Paragraph {
+                text: "Memory chapter body.".into(),
+                kind: ParagraphKind::Prose,
+            },
+            SemanticBlock::TocEntry {
+                title: "Memory".into(),
+                page_label: "2".into(),
+                target_chapter: None,
+            },
+        ],
+    };
+    let doc = ast_to_book_document(&ast, "Linkable TOC", "en", Vec::new());
+    let bytes = EpubWriter::new().write_to_bytes(&doc).unwrap();
+    let chapters = epub_chapters_from_bytes(&bytes);
+    assert_eq!(chapters.len(), 2, "{chapters:?}");
+    assert!(
+        chapters[0].1.contains("<a href=\"chapter-0001.xhtml\">TCP TIMERS</a>"),
+        "{}",
+        chapters[0].1
+    );
+    // The second TOC entry is in chapter 2 and links to chapter 2.
+    assert!(
+        chapters[1].1.contains("<a href=\"chapter-0002.xhtml\">Memory</a>"),
+        "{}",
+        chapters[1].1
+    );
+}
+
 #[test]
 fn synthetic_page_ir_example_is_well_formed() {
     let page = synthetic_two_column_page(0);
