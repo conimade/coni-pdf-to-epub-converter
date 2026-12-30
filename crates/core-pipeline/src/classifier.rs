@@ -136,9 +136,9 @@ impl PageClassifier {
     /// Like [`Self::classify_features`] but aware of the page index.
     pub fn classify_features_at(f: &PageFeatures, page_index: usize) -> PageRoute {
         if page_index == 0
-            && f.valid_chars == 0
+            && f.valid_chars < LOW_TEXT_CHAR_THRESHOLD
             && (f.image_ratio > HIGH_IMAGE_RATIO_THRESHOLD
-                || f.ink_ratio >= NON_BLANK_INK_THRESHOLD)
+                || (f.valid_chars == 0 && f.ink_ratio >= NON_BLANK_INK_THRESHOLD))
         {
             return PageRoute::ImagePage;
         }
@@ -338,6 +338,21 @@ mod tests {
             PageClassifier::classify_features_at(&cover, 3),
             PageRoute::OcrScan { .. }
         ));
+        // Real-world covers often keep a few stray text characters (e.g. the
+        // TCP-IP book cover has 18 chars over a full-page image) and must
+        // still avoid OCR.
+        let cover_with_stray_text = PageFeatures {
+            valid_chars: 18,
+            garbled_chars: 0,
+            image_ratio: 1.0,
+            path_count: 0,
+            image_count: 1,
+            ink_ratio: 0.0,
+        };
+        assert_eq!(
+            PageClassifier::classify_features_at(&cover_with_stray_text, 0),
+            PageRoute::ImagePage
+        );
         // A text-bearing first page keeps normal routing.
         let text_first = feat(30, 0, 0.9, 1);
         assert_eq!(

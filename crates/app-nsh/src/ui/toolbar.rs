@@ -46,7 +46,10 @@ pub fn build(state: Signal<UiState>, s: &UiState) -> View {
     let model_summary = s.model_info.summary.clone();
     let output_text = match s.settings.output_dir.as_deref() {
         Some(dir) if !dir.trim().is_empty() => format!("输出到: {dir}"),
-        _ => "默认: 与源 PDF 所在目录相同 (点击选择输出目录)".to_string(),
+        _ => match core_pipeline::model::default_output_dir() {
+            Some(dir) => format!("输出到: {} (默认下载目录)", dir.display()),
+            None => "默认: 与源 PDF 所在目录相同 (点击选择输出目录)".to_string(),
+        },
     };
 
     // Mode segmented control.

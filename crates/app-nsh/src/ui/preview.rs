@@ -28,7 +28,7 @@ fn page_row(
     let detail = route_detail(route);
 
     let thumb_view: AnyElement = match thumb {
-        Some(t) => image(ImageSrc::rgba(t.width, t.height, t.rgba.clone()))
+        Some(t) => image(ImageSrc::rgba(t.width, t.height, std::sync::Arc::clone(&t.rgba)))
             .w(px(108.0))
             .h(px(116.0))
             .object_fit(ResizeMode::Contain)

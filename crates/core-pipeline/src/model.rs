@@ -1,6 +1,20 @@
 //! Semantic IR (Intermediate Representation) and configuration types.
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
+
+/// Default output directory: the current user's Downloads folder.
+///
+/// Windows uses `%USERPROFILE%\\Downloads`; other platforms fall back to
+/// `$HOME/Downloads`. Returns `None` when neither home variable is set, in
+/// which case callers should fall back to the source PDF's directory.
+pub fn default_output_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))?;
+    Some(PathBuf::from(home).join("Downloads"))
+}
 
 /// How a single PDF page should be processed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,7 +74,8 @@ pub struct ConversionConfig {
     pub ocr_output_mode: OcrOutputMode,
     /// Prefer DirectML GPU acceleration when available.
     pub prefer_gpu: bool,
-    /// Output directory; `None` means same directory as source PDF.
+    /// Output directory; `None` means [`default_output_dir`] (the user's
+    /// Downloads folder, falling back to the source PDF directory).
     pub output_dir: Option<String>,
     /// Per-page manual route overrides (0-based page index → route).
     pub page_overrides: Vec<(usize, PageRoute)>,

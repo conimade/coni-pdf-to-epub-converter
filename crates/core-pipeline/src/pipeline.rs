@@ -258,6 +258,7 @@ impl ConversionPipeline {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
+            .or_else(crate::model::default_output_dir)
             .unwrap_or_else(|| {
                 pdf_path
                     .parent()

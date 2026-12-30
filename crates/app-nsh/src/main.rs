@@ -11,8 +11,12 @@ mod app;
 mod state;
 mod ui;
 
+use std::cell::RefCell;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use core_pipeline::pipeline::PipelineEvent;
 
 use crossbeam_channel::unbounded;
 use nsh_core::element::desktop;
@@ -41,12 +45,29 @@ pub fn ConiApp() -> impl IntoElement {
     }
     state.with(|s| s.spawn_model_check());
 
-    // Drain worker events on the engine thread every 40 ms.
+    // Drain worker events on the engine thread every 40 ms. Progress/thumbnail
+    // events are coalesced to at most ~3 UI updates/sec: rebuilding the whole
+    // preview (potentially hundreds of page rows) on every page event is both
+    // wasteful and, in NSH, retains the superseded image views until OOM.
+    let pending: Rc<RefCell<Vec<AppEvent>>> = Rc::new(RefCell::new(Vec::new()));
+    let last_apply: Rc<RefCell<Instant>> =
+        Rc::new(RefCell::new(Instant::now() - Duration::from_secs(1)));
+    let pending_timer = Rc::clone(&pending);
+    let last_timer = Rc::clone(&last_apply);
     set_interval(Duration::from_millis(40), move || {
-        let events: Vec<AppEvent> = rx.try_iter().collect();
-        if !events.is_empty() {
-            state.update(|s| s.handle_events(events));
+        let mut queue = pending_timer.borrow_mut();
+        queue.extend(rx.try_iter());
+        if queue.is_empty() {
+            return;
         }
+        let immediate = queue.iter().any(is_immediate_event);
+        if !immediate && last_timer.borrow().elapsed() < Duration::from_millis(300) {
+            return;
+        }
+        let events: Vec<AppEvent> = std::mem::take(&mut *queue);
+        drop(queue);
+        *last_timer.borrow_mut() = Instant::now();
+        state.update(|s| s.handle_events(events));
     });
 
     let smoke_scheduled = std::rc::Rc::new(std::cell::Cell::new(false));
@@ -134,6 +155,19 @@ pub fn ConiApp() -> impl IntoElement {
                     })
                 }))
         })
+}
+
+fn is_immediate_event(ev: &AppEvent) -> bool {
+    matches!(
+        ev,
+        AppEvent::InspectDone { .. }
+            | AppEvent::ModelInfo(_)
+            | AppEvent::ModelDownloadDone(_)
+            | AppEvent::BatchFinished
+            | AppEvent::Pipeline(
+                PipelineEvent::TaskCompleted { .. } | PipelineEvent::TaskFailed { .. }
+            )
+    )
 }
 
 fn icon_path() -> Option<PathBuf> {

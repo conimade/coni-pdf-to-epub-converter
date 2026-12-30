@@ -5,6 +5,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use core_pipeline::model::{ConversionConfig, ConversionMode, OcrOutputMode, PageRoute, ScanReason};
 use core_pipeline::model_mgr::{DownloadProgress, FileCheck, ModelManager, ModelStatus};
@@ -209,7 +210,7 @@ pub fn is_pdf_path(path: &Path) -> bool {
 pub struct Thumb {
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    pub rgba: Arc<[u8]>,
 }
 
 /// Decode a PNG thumbnail into straight RGBA bytes.
@@ -221,7 +222,7 @@ pub fn decode_png_to_thumb(png: &[u8]) -> Result<Thumb, String> {
     Ok(Thumb {
         width,
         height,
-        rgba: img.into_raw(),
+        rgba: Arc::from(img.into_raw()),
     })
 }
 
