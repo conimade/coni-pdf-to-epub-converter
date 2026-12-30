@@ -8,6 +8,7 @@
 //! with the engine thread through a crossbeam channel polled by a timer.
 
 mod app;
+mod cli;
 mod state;
 mod ui;
 
@@ -33,13 +34,15 @@ pub fn ConiApp() -> impl IntoElement {
     let (tx, rx) = unbounded::<AppEvent>();
     let state = signal_with(UiState::new(tx), SignalEquals::Never);
 
-    let initial_paths: Vec<PathBuf> = std::env::args()
-        .skip(1)
-        .filter(|a| !a.starts_with("--"))
-        .map(PathBuf::from)
-        .collect();
-    let smoke_test = std::env::args().any(|a| a == "--smoke-test");
+    let options = cli::parse_args(std::env::args().skip(1))
+        .unwrap_or_else(|err| panic!("命令行参数错误: {err}"));
+    let initial_paths: Vec<PathBuf> = options.pdf_paths.clone();
+    let smoke_test = options.smoke_test;
 
+    state.update(|s| {
+        s.settings.layout_mode = options.layout_mode;
+        s.settings.dump_layout_ir = options.dump_layout_ir.clone();
+    });
     if !initial_paths.is_empty() {
         state.update(|s| s.add_paths(&initial_paths));
     }
@@ -184,6 +187,23 @@ fn icon_path() -> Option<PathBuf> {
 }
 
 fn main() -> std::process::ExitCode {
+    let options = match cli::parse_args(std::env::args().skip(1)) {
+        Ok(options) => options,
+        Err(err) => {
+            eprintln!("参数错误: {err}");
+            return std::process::ExitCode::from(2);
+        }
+    };
+    if options.headless {
+        return match cli::run_headless(&options) {
+            Ok(0) => std::process::ExitCode::SUCCESS,
+            Ok(_) => std::process::ExitCode::from(1),
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::ExitCode::from(2)
+            }
+        };
+    }
     let source = AppSource::Rust(Root::of::<ConiApp>());
     let options = AppOptions {
         app_id: "com.conimade.coni-pdf-to-epub".to_string(),

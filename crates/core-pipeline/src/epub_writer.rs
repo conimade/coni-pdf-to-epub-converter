@@ -364,6 +364,7 @@ fn derive_identifier(title: &str, chapters: &[Chapter]) -> String {
             match block {
                 ContentBlock::Heading { text, .. } => hasher.update(text.as_bytes()),
                 ContentBlock::Paragraph { text, .. } => hasher.update(text.as_bytes()),
+                ContentBlock::CodeBlock { code } => hasher.update(code.as_bytes()),
                 ContentBlock::Image { asset_id, .. } => hasher.update(asset_id.as_bytes()),
                 ContentBlock::PageImage { asset_id } => hasher.update(asset_id.as_bytes()),
                 ContentBlock::OcrFallbackPage {
@@ -452,6 +453,11 @@ fn render_chapter_xhtml(
                     "<p class=\"{class}\">{}</p>\n",
                     escape_xml(text.trim())
                 ));
+            }
+            ContentBlock::CodeBlock { code } => {
+                body.push_str("<pre><code>");
+                body.push_str(&escape_xml(code));
+                body.push_str("</code></pre>\n");
             }
             ContentBlock::Image { asset_id, caption } => {
                 let Some(asset) = assets.iter().find(|a| &a.id == asset_id) else {
@@ -1006,5 +1012,37 @@ mod tests {
             escape_xml("a<b>&\"'\u{0001}c"),
             "a&lt;b&gt;&amp;&quot;&apos;c"
         );
+    }
+
+    #[test]
+    fn default_stylesheet_is_bundled_with_refined_rules() {
+        let doc = sample_doc();
+        let bytes = EpubWriter::new().write_to_bytes(&doc).unwrap();
+        let entries = read_zip(&bytes);
+        let css = entries
+            .iter()
+            .find(|(n, _, _)| n == "OEBPS/styles/style.css")
+            .expect("style.css must be bundled");
+        let css = String::from_utf8(css.2.clone()).unwrap();
+        assert_eq!(css, DEFAULT_CSS);
+        for rule in [
+            "line-height: 1.65",
+            "text-indent: 2em",
+            "font-family: \"SFMono-Regular\", Consolas",
+            "white-space: pre-wrap",
+            "max-width: 100%",
+            "prefers-color-scheme: dark",
+            "break-after: avoid",
+            "figure img",
+        ] {
+            assert!(css.contains(rule), "missing CSS rule `{rule}`");
+        }
+        // Every chapter links the stylesheet.
+        let ch1 = entries
+            .iter()
+            .find(|(n, _, _)| n == "OEBPS/text/chapter-0001.xhtml")
+            .unwrap();
+        let ch1 = String::from_utf8(ch1.2.clone()).unwrap();
+        assert!(ch1.contains("href=\"../styles/style.css\""));
     }
 }

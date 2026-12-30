@@ -1,45 +1,93 @@
-/* Default reading stylesheet for EPUB 3 output. */
+/* Default reading stylesheet for EPUB 3 output (V1.1). */
 html, body {
   margin: 0;
   padding: 0;
 }
 
 body {
-  font-family: "Noto Serif CJK SC", "Source Han Serif SC", "Songti SC", serif;
-  line-height: 1.7;
+  font-family: "Noto Serif CJK SC", "Source Han Serif SC", "Songti SC", Georgia, serif;
+  line-height: 1.65;
+  margin: 5%;
+  color: #1a1a1a;
+  background-color: #ffffff;
   text-align: justify;
-  padding: 0.5em 0.75em;
   word-wrap: break-word;
 }
 
 h1, h2, h3, h4, h5, h6 {
-  font-family: "Noto Sans CJK SC", "Source Han Sans SC", "PingFang SC", sans-serif;
+  font-family: "Noto Sans CJK SC", "Source Han Sans SC", "PingFang SC", Arial, sans-serif;
   line-height: 1.3;
-  margin: 1.1em 0 0.6em;
+  margin-top: 1.5em;
+  margin-bottom: 0.6em;
   text-align: left;
+  break-after: avoid;
+  page-break-after: avoid;
 }
 
-h1 {
-  font-size: 1.6em;
-  margin-top: 0.6em;
-}
-
+h1 { font-size: 1.6em; margin-top: 1.0em; }
 h2 { font-size: 1.35em; }
 h3 { font-size: 1.18em; }
 
 p {
-  margin: 0 0 0.55em;
-  text-indent: 0;
+  text-indent: 2em;
+  margin-top: 0;
+  margin-bottom: 0.6em;
+  text-align: justify;
+  orphans: 2;
+  widows: 2;
 }
 
 p.indent {
   text-indent: 2em;
 }
 
-figure {
+/* Code blocks: preserve indentation, wrap long lines for narrow screens. */
+pre {
+  background: #f5f5f5;
+  color: #1a1a1a;
+  padding: 0.8em;
+  border-radius: 4px;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-wrap: break-word;
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+  font-size: 0.9em;
+  line-height: 1.4;
+  text-indent: 0;
+  text-align: left;
   margin: 1em 0;
+  page-break-inside: avoid;
+}
+
+code {
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+  font-size: 0.92em;
+}
+
+pre code {
+  background: transparent;
+  padding: 0;
+  font-size: 1em;
+  white-space: inherit;
+}
+
+figure {
+  margin: 1.2em 0;
   text-align: center;
   page-break-inside: avoid;
+  break-inside: avoid;
+}
+
+figure img {
+  max-width: 100%;
+  height: auto;
+}
+
+figcaption {
+  font-size: 0.85em;
+  color: #555;
+  margin-top: 0.35em;
+  text-align: center;
 }
 
 figure img, .ocr-fallback-page img, .page-image img {
@@ -50,6 +98,7 @@ figure img, .ocr-fallback-page img, .page-image img {
 /* Full-page image chapters (cover, title page, illustration). */
 body.page-image-body {
   padding: 0;
+  margin: 0;
 }
 
 .page-image {
@@ -65,12 +114,6 @@ body.page-image-body {
   max-width: 100%;
   height: auto;
   margin: 0 auto;
-}
-
-figcaption {
-  font-size: 0.85em;
-  color: #555;
-  margin-top: 0.35em;
 }
 
 /* Original page image with visually hidden OCR text for accessibility. */
@@ -106,4 +149,19 @@ nav#toc > ol {
 nav#toc a {
   text-decoration: none;
   color: inherit;
+}
+
+/* Dark-mode friendly colors for readers that support color schemes. */
+@media (prefers-color-scheme: dark) {
+  body {
+    color: #e6e6e6;
+    background-color: #121212;
+  }
+  pre {
+    background: #1e1e1e;
+    color: #e6e6e6;
+  }
+  figcaption {
+    color: #b5b5b5;
+  }
 }

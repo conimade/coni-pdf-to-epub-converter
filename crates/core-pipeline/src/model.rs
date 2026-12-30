@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+pub use layout_ir::LayoutMode;
 use serde::{Deserialize, Serialize};
 
 /// Default output directory: the current user's Downloads folder.
@@ -81,6 +82,12 @@ pub struct ConversionConfig {
     pub page_overrides: Vec<(usize, PageRoute)>,
     /// Model directory override (defaults to `%LOCALAPPDATA%` location).
     pub model_dir: Option<String>,
+    /// Layout reconstruction mode (`auto` by default, `raw` = V1.0 output).
+    #[serde(default)]
+    pub layout_mode: LayoutMode,
+    /// Optional path to write the intermediate Layout IR / DocumentAST JSON.
+    #[serde(default)]
+    pub dump_layout_ir: Option<String>,
 }
 
 impl Default for ConversionConfig {
@@ -93,6 +100,8 @@ impl Default for ConversionConfig {
             output_dir: None,
             page_overrides: Vec::new(),
             model_dir: None,
+            layout_mode: LayoutMode::Auto,
+            dump_layout_ir: None,
         }
     }
 }
@@ -120,6 +129,8 @@ pub struct Chapter {
 pub enum ContentBlock {
     Heading { level: u8, text: String },
     Paragraph { text: String, indent: bool },
+    /// Preformatted code block; whitespace and line breaks must be preserved.
+    CodeBlock { code: String },
     Image { asset_id: String, caption: Option<String> },
     /// Full-page image (cover / title page / illustration page) embedded
     /// as-is without any surrounding text.

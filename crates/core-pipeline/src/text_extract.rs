@@ -13,6 +13,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::{PipelineError, Result};
 use crate::image_encode::compress_image_for_epub;
 use crate::model::{Chapter, ContentBlock, ImageAsset};
+use layout_ir::{
+    ExtractSource, ImageRegion, NormRect, PageIR, RawElement, TextSpan,
+};
 
 /// A single character with its top-down bounding box in PDF points.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -27,6 +30,12 @@ pub struct TextChar {
     /// Bottom Y.
     pub y1: f32,
     pub font_size: f32,
+    #[serde(default)]
+    pub is_bold: bool,
+    #[serde(default)]
+    pub is_monospace: bool,
+    #[serde(default)]
+    pub font_name: String,
 }
 
 impl TextChar {
@@ -73,6 +82,12 @@ pub struct TextLine {
     pub y1: f32,
     pub font_size: f32,
     pub char_count: usize,
+    #[serde(default)]
+    pub is_bold: bool,
+    #[serde(default)]
+    pub is_monospace: bool,
+    #[serde(default)]
+    pub font_name: String,
 }
 
 impl TextLine {
@@ -189,9 +204,9 @@ pub fn detect_header_footer_templates(pages: &[&TextPage], max_sample: usize) ->
     }
 }
 
-/// Cluster characters into physical lines by Y center with tolerance
-/// `0.3 * font_size`, then sort characters within a line by X.
-pub fn cluster_lines(chars: &[TextChar]) -> Vec<TextLine> {
+/// Group characters into same-baseline rows by Y center with tolerance
+/// `0.3 * font_size` (deterministic, sorted by center Y then X).
+fn cluster_char_groups(chars: &[TextChar]) -> Vec<Vec<&TextChar>> {
     let mut filtered: Vec<&TextChar> = chars
         .iter()
         .filter(|c| !matches!(c.text, '\n' | '\r' | '\u{0000}'))
@@ -229,61 +244,142 @@ pub fn cluster_lines(chars: &[TextChar]) -> Vec<TextLine> {
         group_center = cy;
         group_font = fs;
     }
+    groups
+}
 
+fn make_text_line(mut group: Vec<&TextChar>) -> TextLine {
+    group.sort_by(|a, b| {
+        a.x0
+            .partial_cmp(&b.x0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut text = String::new();
+    let mut max_fs = 0.0f32;
+    let mut sum_fs = 0.0f32;
+    let mut count = 0usize;
+    let mut bold_count = 0usize;
+    let mut mono_count = 0usize;
+    let mut font_name = String::new();
+    let mut prev_x1 = f32::NEG_INFINITY;
+    for ch in &group {
+        // Ligature glyphs in some PDFs produce an extra space whose bbox
+        // overlaps the ligature glyph (`fi` + overlapping space). Drop such
+        // phantom spaces, which would otherwise split words ("fi nish").
+        if ch.text.is_whitespace()
+            && ch.width() > 0.0
+            && ch.x0 < prev_x1 - ch.width() * 0.5
+        {
+            continue;
+        }
+        text.push(ch.text);
+        if !ch.text.is_whitespace() {
+            prev_x1 = prev_x1.max(ch.x1);
+        }
+        max_fs = max_fs.max(ch.font_size);
+        if !ch.text.is_whitespace() {
+            sum_fs += ch.font_size;
+            count += 1;
+            if ch.is_bold {
+                bold_count += 1;
+            }
+            if ch.is_monospace {
+                mono_count += 1;
+            }
+            if font_name.is_empty() && !ch.font_name.is_empty() {
+                font_name = ch.font_name.clone();
+            }
+        }
+    }
+    let x0 = group.iter().map(|c| c.x0).fold(f32::INFINITY, f32::min);
+    let x1 = group
+        .iter()
+        .map(|c| c.x1)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let y0 = group.iter().map(|c| c.y0).fold(f32::INFINITY, f32::min);
+    let y1 = group
+        .iter()
+        .map(|c| c.y1)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let font_size = if count > 0 {
+        sum_fs / count as f32
+    } else {
+        max_fs
+    };
+    TextLine {
+        text: text.trim().to_string(),
+        x0,
+        x1,
+        y0,
+        y1,
+        font_size: if font_size > 0.0 {
+            font_size
+        } else {
+            max_fs.max(1.0)
+        },
+        char_count: count,
+        is_bold: count > 0 && bold_count * 2 > count,
+        is_monospace: count > 0 && mono_count * 2 > count,
+        font_name,
+    }
+}
+
+/// Cluster characters into physical lines by Y center with tolerance
+/// `0.3 * font_size`, then sort characters within a line by X.
+pub fn cluster_lines(chars: &[TextChar]) -> Vec<TextLine> {
+    let groups = cluster_char_groups(chars);
     let mut lines: Vec<TextLine> = groups
         .into_iter()
-        .map(|mut group| {
-            group.sort_by(|a, b| {
-                a.x0
-                    .partial_cmp(&b.x0)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            let mut text = String::new();
-            let mut max_fs = 0.0f32;
-            let mut sum_fs = 0.0f32;
-            let mut count = 0usize;
-            for ch in &group {
-                text.push(ch.text);
-                max_fs = max_fs.max(ch.font_size);
-                if !ch.text.is_whitespace() {
-                    sum_fs += ch.font_size;
-                    count += 1;
-                }
-            }
-            let x0 = group
-                .iter()
-                .map(|c| c.x0)
-                .fold(f32::INFINITY, f32::min);
-            let x1 = group
-                .iter()
-                .map(|c| c.x1)
-                .fold(f32::NEG_INFINITY, f32::max);
-            let y0 = group
-                .iter()
-                .map(|c| c.y0)
-                .fold(f32::INFINITY, f32::min);
-            let y1 = group
-                .iter()
-                .map(|c| c.y1)
-                .fold(f32::NEG_INFINITY, f32::max);
-            let font_size = if count > 0 {
-                sum_fs / count as f32
-            } else {
-                max_fs
-            };
-            TextLine {
-                text: text.trim().to_string(),
-                x0,
-                x1,
-                y0,
-                y1,
-                font_size: if font_size > 0.0 { font_size } else { max_fs.max(1.0) },
-                char_count: count,
-            }
-        })
+        .map(make_text_line)
         .filter(|l| !l.text.is_empty())
         .collect();
 
+    lines.sort_by(|a, b| {
+        a.center_y()
+            .partial_cmp(&b.center_y())
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.x0.partial_cmp(&b.x0).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    lines
+}
+
+/// Cluster characters into layout fragments: same as [`cluster_lines`] but
+/// splits each visual row at wide horizontal gaps (> 1.5 × font size) so
+/// separate text columns become distinct `TextSpan`s instead of being glued
+/// into one line across the gutter.
+pub fn cluster_layout_fragments(chars: &[TextChar]) -> Vec<TextLine> {
+    let groups = cluster_char_groups(chars);
+    let mut lines: Vec<TextLine> = Vec::new();
+    for mut group in groups {
+        group.sort_by(|a, b| {
+            a.x0
+                .partial_cmp(&b.x0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let max_fs = group
+            .iter()
+            .map(|c| c.font_size.max(1.0))
+            .fold(0.0f32, f32::max);
+        let gap_limit = max_fs * 1.5;
+        let mut segment: Vec<&TextChar> = Vec::new();
+        let mut seg_right = f32::NEG_INFINITY;
+        for ch in group {
+            if !segment.is_empty() && ch.x0 - seg_right > gap_limit {
+                let line = make_text_line(std::mem::take(&mut segment));
+                if !line.text.is_empty() {
+                    lines.push(line);
+                }
+                seg_right = f32::NEG_INFINITY;
+            }
+            seg_right = seg_right.max(ch.x1);
+            segment.push(ch);
+        }
+        if !segment.is_empty() {
+            let line = make_text_line(segment);
+            if !line.text.is_empty() {
+                lines.push(line);
+            }
+        }
+    }
     lines.sort_by(|a, b| {
         a.center_y()
             .partial_cmp(&b.center_y())
@@ -475,13 +571,52 @@ pub fn heading_level(line: &TextLine, base_size: f32) -> Option<u8> {
     })
 }
 
-/// Convert a live Pdfium page into a [`TextPage`] (chars + non-fullscreen
-/// inline images compressed to JPEG for EPUB embedding).
-pub fn extract_text_page(
+/// Font family names that imply a monospace font.
+fn is_monospace_font_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("mono")
+        || lower.contains("courier")
+        || lower.contains("consolas")
+        || lower.contains("menlo")
+        || lower.contains("code")
+        || lower.contains("fixed")
+}
+
+/// Infer bold weight from Pdfium's font weight value / name.
+fn is_bold_font(name: &str, weight: Option<PdfFontWeight>) -> bool {
+    let heavy = match weight {
+        Some(PdfFontWeight::Weight600)
+        | Some(PdfFontWeight::Weight700Bold)
+        | Some(PdfFontWeight::Weight800)
+        | Some(PdfFontWeight::Weight900) => true,
+        Some(PdfFontWeight::Custom(w)) => w >= 600,
+        _ => false,
+    };
+    if heavy {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    lower.contains("bold")
+        || lower.contains("black")
+        || lower.contains("heavy")
+        || lower.contains("semibold")
+        || lower.contains("demibold")
+}
+
+/// Raw extraction result shared by the legacy `TextPage` and the new `PageIR`
+/// adapter.
+struct RawPage {
+    width: f32,
+    height: f32,
+    chars: Vec<TextChar>,
+    images: Vec<PageImage>,
+}
+
+fn extract_raw_page(
     doc: &PdfDocument<'_>,
     page: &PdfPage,
     page_index: usize,
-) -> Result<TextPage> {
+) -> Result<RawPage> {
     let page_w = page.width().value;
     let page_h = page.height().value;
     let mut chars = Vec::new();
@@ -494,11 +629,22 @@ pub fn extract_text_page(
             if c == '\r' || c == '\n' || c == '\u{0000}' {
                 continue;
             }
+            // Some PDF fonts map a custom glyph (typically a line-end hyphen)
+            // to a C0 control character. Normalize the common U+0002 case and
+            // drop any other control characters so they never leak into text.
+            let c = if c == '\u{0002}' {
+                '-'
+            } else if c.is_control() {
+                continue;
+            } else {
+                c
+            };
             let rect = match ch.loose_bounds() {
                 Ok(r) => r,
                 Err(_) => continue,
             };
             let font_size = ch.scaled_font_size().value;
+            let font_name = ch.font_name();
             let x0 = rect.left().value;
             let x1 = rect.right().value;
             // PDF coordinates are bottom-up; convert to top-down.
@@ -511,6 +657,9 @@ pub fn extract_text_page(
                 x1,
                 y1,
                 font_size: if font_size > 0.0 { font_size } else { 12.0 },
+                is_bold: is_bold_font(&font_name, ch.font_weight()),
+                is_monospace: ch.font_is_fixed_pitch() || is_monospace_font_name(&font_name),
+                font_name,
             });
         }
     }
@@ -564,13 +713,93 @@ pub fn extract_text_page(
         });
     }
 
-    Ok(TextPage {
-        page_index,
+    Ok(RawPage {
         width: page_w,
         height: page_h,
         chars,
         images,
     })
+}
+
+/// Convert a live Pdfium page into a [`TextPage`] (chars + non-fullscreen
+/// inline images compressed to JPEG for EPUB embedding).
+pub fn extract_text_page(
+    doc: &PdfDocument<'_>,
+    page: &PdfPage,
+    page_index: usize,
+) -> Result<TextPage> {
+    let raw = extract_raw_page(doc, page, page_index)?;
+    Ok(TextPage {
+        page_index,
+        width: raw.width,
+        height: raw.height,
+        chars: raw.chars,
+        images: raw.images,
+    })
+}
+
+/// A page converted to the unified Layout IR, together with the extracted
+/// image assets referenced by its `ImageRegion`s.
+#[derive(Debug, Clone, Default)]
+pub struct LayoutPage {
+    pub ir: PageIR,
+    pub images: Vec<PageImage>,
+}
+
+/// Convert a live Pdfium page into Layout IR (`PageIR` + image assets).
+///
+/// Text spans keep font size, bold/monospace flags, font name and their exact
+/// normalized bounding boxes. Inline images become `ImageRegion` placeholders
+/// whose `image_id` indexes into `LayoutPage::images`.
+pub fn extract_layout_page(
+    doc: &PdfDocument<'_>,
+    page: &PdfPage,
+    page_index: usize,
+) -> Result<LayoutPage> {
+    let raw = extract_raw_page(doc, page, page_index)?;
+    let mut elements: Vec<RawElement> = Vec::new();
+    for line in cluster_layout_fragments(&raw.chars) {
+        let bbox = NormRect::from_abs(line.x0, line.y0, line.x1, line.y1, raw.width, raw.height);
+        elements.push(RawElement::TextSpan(TextSpan {
+            text: line.text,
+            bbox,
+            font_size: line.font_size,
+            is_bold: line.is_bold,
+            is_monospace: line.is_monospace,
+            font_name: line.font_name,
+            source: ExtractSource::Vector,
+        }));
+    }
+    for img in &raw.images {
+        let bbox = NormRect::from_abs(
+            img.x,
+            img.y,
+            img.x + img.width,
+            img.y + img.height,
+            raw.width,
+            raw.height,
+        );
+        elements.push(RawElement::ImageRegion(ImageRegion {
+            bbox,
+            image_id: img.asset_id.clone(),
+        }));
+    }
+    Ok(LayoutPage {
+        ir: PageIR {
+            page_index,
+            width_pt: raw.width,
+            height_pt: raw.height,
+            elements,
+        },
+        images: raw.images,
+    })
+}
+
+/// Serialize any Layout IR structure to pretty JSON (used by
+/// `--dump-layout-ir`).
+pub fn layout_ir_to_json<T: Serialize>(value: &T) -> Result<String> {
+    serde_json::to_string_pretty(value)
+        .map_err(|e| PipelineError::Epub(format!("导出 Layout IR JSON 失败: {e}")))
 }
 
 /// Build semantic chapters from vector pages (T05 + T06 combined pipeline).
@@ -762,6 +991,9 @@ mod tests {
                 x1: cx + w,
                 y1: y + font_size,
                 font_size,
+                is_bold: false,
+                is_monospace: false,
+                font_name: String::new(),
             });
             cx += w;
         }
@@ -780,6 +1012,47 @@ mod tests {
             chars,
             images: Vec::new(),
         }
+    }
+
+    #[test]
+    fn cluster_lines_preserves_bold_and_monospace_metadata() {
+        let mut chars = line_chars("code();", 40.0, 100.0, 10.0);
+        for c in &mut chars {
+            c.is_monospace = true;
+            c.font_name = "Courier New".into();
+        }
+        let mut heading = line_chars("Chapter 1", 40.0, 50.0, 24.0);
+        for c in &mut heading {
+            c.is_bold = true;
+            c.font_name = "Arial Bold".into();
+        }
+        chars.extend(heading);
+        let lines = cluster_lines(&chars);
+        assert_eq!(lines.len(), 2);
+        let code = lines.iter().find(|l| l.text == "code();").unwrap();
+        assert!(code.is_monospace);
+        assert_eq!(code.font_name, "Courier New");
+        let head = lines.iter().find(|l| l.text == "Chapter 1").unwrap();
+        assert!(head.is_bold);
+        assert_eq!(head.font_name, "Arial Bold");
+        // NormRect conversion keeps the exact bbox normalized.
+        let bbox = NormRect::from_abs(head.x0, head.y0, head.x1, head.y1, 600.0, 800.0);
+        assert!((bbox.x0 - head.x0 / 600.0).abs() < 1e-5);
+        assert!((bbox.y1 - head.y1 / 800.0).abs() < 1e-5);
+        let span = TextSpan {
+            text: head.text.clone(),
+            bbox,
+            font_size: head.font_size,
+            is_bold: head.is_bold,
+            is_monospace: head.is_monospace,
+            font_name: head.font_name.clone(),
+            source: ExtractSource::Vector,
+        };
+        let json = layout_ir_to_json(&span).unwrap();
+        assert!(json.contains("\"is_bold\": true"));
+        assert!(json.contains("\"font_name\": \"Arial Bold\""));
+        assert!(json.contains("\"font_size\""));
+        assert!(json.contains("\"x0\""));
     }
 
     #[test]

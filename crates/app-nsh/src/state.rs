@@ -7,7 +7,9 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use core_pipeline::model::{ConversionConfig, ConversionMode, OcrOutputMode, PageRoute, ScanReason};
+use core_pipeline::model::{
+    ConversionConfig, ConversionMode, LayoutMode, OcrOutputMode, PageRoute, ScanReason,
+};
 use core_pipeline::model_mgr::{DownloadProgress, FileCheck, ModelManager, ModelStatus};
 use core_pipeline::pipeline::{DocumentInspection, PipelineEvent};
 
@@ -507,6 +509,8 @@ pub struct AppSettings {
     pub ocr_output_mode: OcrOutputMode,
     pub prefer_gpu: bool,
     pub model_dir: Option<String>,
+    pub layout_mode: LayoutMode,
+    pub dump_layout_ir: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -518,6 +522,8 @@ impl Default for AppSettings {
             ocr_output_mode: OcrOutputMode::Reflow,
             prefer_gpu: true,
             model_dir: None,
+            layout_mode: LayoutMode::Auto,
+            dump_layout_ir: None,
         }
     }
 }
@@ -532,6 +538,8 @@ impl AppSettings {
             output_dir: self.output_dir.clone(),
             page_overrides: Vec::new(),
             model_dir: self.model_dir.clone(),
+            layout_mode: self.layout_mode,
+            dump_layout_ir: self.dump_layout_ir.clone(),
         }
     }
 }

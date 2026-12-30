@@ -5,6 +5,7 @@
 //! streamed through a `crossbeam-channel` as [`PipelineEvent`] values, and a
 //! cooperative [`CancellationToken`] stops a run between pages.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -13,10 +14,14 @@ use crossbeam_channel::Sender;
 use pdfium_render::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use layout_ir::{reconstruct_pages, DocumentAST, LayoutMode, PageIR};
+
 use crate::classifier::PageClassifier;
 use crate::epub_writer::EpubWriter;
 use crate::error::{PipelineError, Result};
 use crate::image_encode::compress_rgba_for_epub;
+use crate::layout_bridge::ast_to_book_document;
+use crate::layout_engine::{combine_asts, dump_layout_ir, ocr_page_to_ir};
 use crate::model::{
     BookDocument, BookMetadata, Chapter, ContentBlock, ConversionConfig, ImageAsset, OcrOutputMode,
     PageRoute, ScanReason,
@@ -24,7 +29,9 @@ use crate::model::{
 use crate::model_mgr::ModelManager;
 use crate::ocr_engine::{ocr_to_blocks, OcrEngine, OcrPageResult};
 use crate::pdf_loader::{self, PdfiumLoader};
-use crate::text_extract::{collect_assets, extract_chapters, extract_text_page, TextPage};
+use crate::text_extract::{
+    collect_assets, extract_chapters, extract_layout_page, extract_text_page, TextPage,
+};
 
 /// Progress stage labels shown in the UI.
 pub const STAGE_CLASSIFY: &str = "检测中";
@@ -351,7 +358,14 @@ impl ConversionPipeline {
 
         self.check_cancel()?;
 
-        // ---- Phase 2: per-page conversion in document order ----
+        // ---- Phase 2: layout reconstruction modes (V1.1) ----
+        if self.config.layout_mode != LayoutMode::Raw {
+            return self.run_layout_task(
+                task_id, &loader, &doc, total, &routes, &title, pdf_path,
+            );
+        }
+
+        // ---- Phase 2 (raw): V1.0 per-page conversion in document order ----
         self.emit(PipelineEvent::ProgressUpdated {
             task_id: task_id.to_string(),
             current_page: 0,
@@ -588,6 +602,318 @@ impl ConversionPipeline {
             output_path,
             warnings,
             page_routes: routes,
+        })
+    }
+
+    /// V1.1 layout reconstruction path (`auto` / `single` / `double`).
+    ///
+    /// Vector and reflowed-OCR pages are collected as `PageIR`s in document
+    /// order, reconstructed into a `DocumentAST` (header/footer filtering,
+    /// XY-cut reading order, typography profiling, paragraph merging and
+    /// semantic mapping) and then split into EPUB chapters. Image pages and
+    /// OCR "original image with hidden text" pages keep their dedicated
+    /// chapter rendering and preserve document order between layout runs.
+    fn run_layout_task(
+        &mut self,
+        task_id: &str,
+        loader: &PdfiumLoader,
+        doc: &PdfDocument<'_>,
+        total: usize,
+        routes: &[PageRoute],
+        title: &str,
+        pdf_path: &Path,
+    ) -> Result<ConversionOutcome> {
+        enum Slot {
+            Page(PageIR),
+            Fixed(Chapter),
+        }
+
+        let mode = self.config.layout_mode;
+        let title = title.to_string();
+        let mut warnings: Vec<String> = Vec::new();
+        let mut slots: Vec<Slot> = Vec::new();
+        let mut all_pages: Vec<PageIR> = Vec::new();
+        let mut assets: Vec<ImageAsset> = Vec::new();
+        let mut seen_assets: HashSet<String> = HashSet::new();
+        let mut push_asset = |asset: ImageAsset, assets: &mut Vec<ImageAsset>| {
+            if seen_assets.insert(asset.id.clone()) {
+                assets.push(asset);
+            }
+        };
+
+        self.emit(PipelineEvent::ProgressUpdated {
+            task_id: task_id.to_string(),
+            current_page: 0,
+            total_pages: total,
+            stage: STAGE_CONVERT.to_string(),
+        });
+
+        for i in 0..total {
+            self.check_cancel()?;
+            let route = routes[i].clone();
+            let stage = if matches!(route, PageRoute::OcrScan { .. }) {
+                STAGE_OCR
+            } else {
+                STAGE_CONVERT
+            };
+            self.emit(PipelineEvent::ProgressUpdated {
+                task_id: task_id.to_string(),
+                current_page: i,
+                total_pages: total,
+                stage: stage.to_string(),
+            });
+
+            match route {
+                PageRoute::VectorText => {
+                    let page = loader.page(doc, i)?;
+                    match extract_layout_page(doc, &page, i) {
+                        Ok(layout_page) => {
+                            for img in layout_page.images {
+                                push_asset(
+                                    ImageAsset {
+                                        id: img.asset_id.clone(),
+                                        file_name: img.file_name.clone(),
+                                        data: img.data.clone(),
+                                        media_type: img.media_type.clone(),
+                                    },
+                                    &mut assets,
+                                );
+                            }
+                            slots.push(Slot::Page(layout_page.ir.clone()));
+                            all_pages.push(layout_page.ir);
+                        }
+                        Err(e) => {
+                            let msg = format!("第 {} 页文本解码失败: {e}", i + 1);
+                            warnings.push(msg.clone());
+                            slots.push(Slot::Fixed(Chapter {
+                                title: format!("第 {} 页", i + 1),
+                                level: 1,
+                                blocks: vec![ContentBlock::Paragraph {
+                                    text: format!("【{msg}】"),
+                                    indent: false,
+                                }],
+                            }));
+                        }
+                    }
+                }
+                PageRoute::OcrScan { .. } => {
+                    let page = loader.page(doc, i)?;
+                    let dpi = self.config.ocr_dpi;
+                    let output_mode = self.config.ocr_output_mode;
+                    let result = match self.ocr.as_mut() {
+                        Some(engine) => engine.recognize_page(&page, dpi),
+                        None => Err(PipelineError::OcrFailed("OCR 引擎未初始化".into())),
+                    };
+                    match result {
+                        Ok(ocr_result) => match output_mode {
+                            OcrOutputMode::Reflow => {
+                                let ir = ocr_page_to_ir(
+                                    &ocr_result,
+                                    page.width().value,
+                                    page.height().value,
+                                    i,
+                                    dpi,
+                                );
+                                if ir.spans().next().is_none() {
+                                    let msg = format!("第 {} 页未识别出文字", i + 1);
+                                    warnings.push(msg.clone());
+                                    slots.push(Slot::Fixed(Chapter {
+                                        title: format!("第 {} 页（OCR）", i + 1),
+                                        level: 1,
+                                        blocks: vec![ContentBlock::Paragraph {
+                                            text: format!("【{msg}】"),
+                                            indent: false,
+                                        }],
+                                    }));
+                                } else {
+                                    slots.push(Slot::Page(ir.clone()));
+                                    all_pages.push(ir);
+                                }
+                            }
+                            OcrOutputMode::OriginalImageWithHiddenText => {
+                                let asset_id = format!("ocr-page-{i}");
+                                match encode_page_jpeg(&page, dpi) {
+                                    Ok(data) => {
+                                        push_asset(
+                                            ImageAsset {
+                                                id: asset_id.clone(),
+                                                file_name: format!("{asset_id}.jpg"),
+                                                data,
+                                                media_type: "image/jpeg".to_string(),
+                                            },
+                                            &mut assets,
+                                        );
+                                        slots.push(Slot::Fixed(Chapter {
+                                            title: format!("第 {} 页（OCR）", i + 1),
+                                            level: 1,
+                                            blocks: ocr_to_blocks(
+                                                &ocr_result,
+                                                OcrOutputMode::OriginalImageWithHiddenText,
+                                                &asset_id,
+                                            ),
+                                        }));
+                                    }
+                                    Err(e) => {
+                                        let msg = format!(
+                                            "第 {} 页原图对照模式渲染失败: {e}",
+                                            i + 1
+                                        );
+                                        warnings.push(msg.clone());
+                                        slots.push(Slot::Fixed(Chapter {
+                                            title: format!("第 {} 页（OCR）", i + 1),
+                                            level: 1,
+                                            blocks: vec![ContentBlock::Paragraph {
+                                                text: format!("【{msg}】"),
+                                                indent: false,
+                                            }],
+                                        }));
+                                    }
+                                }
+                            }
+                        },
+                        Err(e) => {
+                            let msg = format!("第 {} 页 OCR 识别失败: {e}", i + 1);
+                            warnings.push(msg.clone());
+                            slots.push(Slot::Fixed(Chapter {
+                                title: format!("第 {} 页（OCR）", i + 1),
+                                level: 1,
+                                blocks: vec![ContentBlock::Paragraph {
+                                    text: format!("【{msg}】"),
+                                    indent: false,
+                                }],
+                            }));
+                        }
+                    }
+                }
+                PageRoute::ImagePage => {
+                    let page = loader.page(doc, i)?;
+                    let asset_id = format!("page-image-{i}");
+                    match encode_page_jpeg(&page, IMAGE_PAGE_DPI) {
+                        Ok(data) => {
+                            push_asset(
+                                ImageAsset {
+                                    id: asset_id.clone(),
+                                    file_name: format!("{asset_id}.jpg"),
+                                    data,
+                                    media_type: "image/jpeg".to_string(),
+                                },
+                                &mut assets,
+                            );
+                            slots.push(Slot::Fixed(Chapter {
+                                title: format!("第 {} 页", i + 1),
+                                level: 1,
+                                blocks: vec![ContentBlock::PageImage { asset_id }],
+                            }));
+                        }
+                        Err(e) => {
+                            let msg = format!("第 {} 页图片渲染失败: {e}", i + 1);
+                            warnings.push(msg.clone());
+                            slots.push(Slot::Fixed(Chapter {
+                                title: format!("第 {} 页", i + 1),
+                                level: 1,
+                                blocks: vec![ContentBlock::Paragraph {
+                                    text: format!("【{msg}】"),
+                                    indent: false,
+                                }],
+                            }));
+                        }
+                    }
+                }
+                PageRoute::Blank => {}
+            }
+
+            self.emit(PipelineEvent::ProgressUpdated {
+                task_id: task_id.to_string(),
+                current_page: i + 1,
+                total_pages: total,
+                stage: stage.to_string(),
+            });
+        }
+
+        // ---- Build chapters by grouping consecutive layout pages ----
+        let mut chapters: Vec<Chapter> = Vec::new();
+        let mut run_asts: Vec<DocumentAST> = Vec::new();
+        let mut pending_run: Vec<PageIR> = Vec::new();
+        let body_assets = assets.clone();
+
+        let flush_run = |run: &mut Vec<PageIR>,
+                         chapters: &mut Vec<Chapter>,
+                         run_asts: &mut Vec<DocumentAST>,
+                         assets: &[ImageAsset]| {
+            if run.is_empty() {
+                return;
+            }
+            let layout = reconstruct_pages(run, mode);
+            run_asts.push(layout.ast.clone());
+            let doc = ast_to_book_document(&layout.ast, &title, "zh-CN", assets.to_vec());
+            chapters.extend(doc.chapters);
+            run.clear();
+        };
+
+        for slot in slots {
+            match slot {
+                Slot::Page(page) => pending_run.push(page),
+                Slot::Fixed(chapter) => {
+                    flush_run(&mut pending_run, &mut chapters, &mut run_asts, &body_assets);
+                    chapters.push(chapter);
+                }
+            }
+        }
+        flush_run(&mut pending_run, &mut chapters, &mut run_asts, &body_assets);
+
+        let combined_ast = combine_asts(&run_asts, all_pages.len());
+        if let Some(dump_path) = self.config.dump_layout_ir.as_deref() {
+            let trimmed = dump_path.trim();
+            if !trimmed.is_empty() {
+                dump_layout_ir(Path::new(trimmed), mode, &all_pages, &combined_ast)?;
+            }
+        }
+
+        if chapters.is_empty() {
+            warnings.push("文档中没有可提取的文本或可识别的图像".to_string());
+            chapters.push(Chapter {
+                title: title.clone(),
+                level: 1,
+                blocks: vec![ContentBlock::Paragraph {
+                    text: "【文档中没有可提取的文本或可识别的图像】".to_string(),
+                    indent: false,
+                }],
+            });
+        }
+
+        self.check_cancel()?;
+
+        // ---- EPUB packaging (atomic write) ----
+        self.emit(PipelineEvent::ProgressUpdated {
+            task_id: task_id.to_string(),
+            current_page: total,
+            total_pages: total,
+            stage: STAGE_PACK.to_string(),
+        });
+        let document = BookDocument {
+            metadata: BookMetadata {
+                title,
+                author: String::new(),
+                language: "zh-CN".to_string(),
+                identifier: String::new(),
+            },
+            chapters,
+            assets,
+        };
+        let target = self.resolve_output_target(pdf_path);
+        let output_path = EpubWriter::new().write_to_path(&document, &target)?;
+
+        self.emit(PipelineEvent::ProgressUpdated {
+            task_id: task_id.to_string(),
+            current_page: total,
+            total_pages: total,
+            stage: STAGE_DONE.to_string(),
+        });
+
+        Ok(ConversionOutcome {
+            output_path,
+            warnings,
+            page_routes: routes.to_vec(),
         })
     }
 }
@@ -891,6 +1217,8 @@ mod tests {
         let mut config = ConversionConfig::default();
         config.output_dir = Some(out_dir.to_string_lossy().into_owned());
         config.page_overrides.push((2, forced_ocr_route()));
+        // This test pins the V1.0 chapter-per-run behaviour of raw mode.
+        config.layout_mode = LayoutMode::Raw;
 
         let (tx, rx) = crossbeam_channel::unbounded();
         let token = CancellationToken::new();
@@ -1173,6 +1501,88 @@ mod tests {
         assert_eq!(routes[1].1, PageRoute::ImagePage);
         assert_eq!(routes[2].1, PageRoute::Blank);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn layout_mode_auto_reconstructs_columns_and_dumps_layout_ir() {
+        let dir = temp_dir("layout-auto");
+        // Two pages: a full-width H1 title above a two-column body, with a
+        // page number in the footer of each page.
+        let page1 = "BT\n/F1 24 Tf\n1 0 0 1 150 740 Tm\n(Two Column Title) Tj\n\
+                     /F1 12 Tf\n1 0 0 1 50 700 Tm\n(Left column line one.) Tj\n\
+                     1 0 0 1 50 682 Tm\n(Left column line two.) Tj\n\
+                     1 0 0 1 330 700 Tm\n(Right column line one.) Tj\n\
+                     1 0 0 1 330 682 Tm\n(Right column line two.) Tj\n\
+                     1 0 0 1 280 24 Tm\n(- 1 -) Tj\nET\n"
+            .to_string();
+        let page2 = "BT\n/F1 12 Tf\n1 0 0 1 50 700 Tm\n(Left second page text.) Tj\n\
+                     1 0 0 1 330 700 Tm\n(Right second page text.) Tj\n\
+                     1 0 0 1 280 24 Tm\n(- 2 -) Tj\nET\n"
+            .to_string();
+        let pdf = dir.join("two-column.pdf");
+        std::fs::write(&pdf, build_test_pdf_streams(&[page1, page2])).unwrap();
+        let out_dir = dir.join("out");
+        let dump_path = dir.join("dump").join("layout-ir.json");
+        let mut config = ConversionConfig::default();
+        config.output_dir = Some(out_dir.to_string_lossy().into_owned());
+        config.layout_mode = LayoutMode::Auto;
+        config.dump_layout_ir = Some(dump_path.to_string_lossy().into_owned());
+
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut pipeline = ConversionPipeline::new(config, tx, CancellationToken::new());
+        let outcome = pipeline.run_task("task-layout", &pdf).unwrap();
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+
+        let chapters = chapter_xhtml_texts(&outcome.output_path);
+        // One H1 heading => one chapter (with both pages of body text).
+        assert_eq!(chapters.len(), 1, "{chapters:?}");
+        let html = &chapters[0];
+        assert!(
+            html.contains("Two Column Title</h1>"),
+            "heading should become a semantic H1: {html}"
+        );
+        let left1 = html.find("Left column line one.").unwrap();
+        let left2 = html.find("Left column line two.").unwrap();
+        let right1 = html.find("Right column line one.").unwrap();
+        let right2 = html.find("Right column line two.").unwrap();
+        assert!(left1 < left2 && left2 < right1 && right1 < right2, "{html}");
+        // Page numbers in the footer are filtered out.
+        assert!(!html.contains("- 1 -") && !html.contains("- 2 -"), "{html}");
+        // Second page content is present after the first page columns.
+        let sleft = html.find("Left second page text.").unwrap();
+        let sright = html.find("Right second page text.").unwrap();
+        assert!(right2 < sleft && sleft < sright, "{html}");
+
+        // --dump-layout-ir wrote a JSON document with pages + AST.
+        let dumped = std::fs::read_to_string(&dump_path).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&dumped).unwrap();
+        assert_eq!(value["layout_mode"], "auto");
+        let pages = value["pages"].as_array().unwrap();
+        assert_eq!(pages.len(), 2);
+        let elements = pages[0]["elements"].as_array().unwrap();
+        assert!(!elements.is_empty());
+        assert_eq!(value["ast"]["page_count"], 2);
+        assert!(value["ast"]["blocks"].as_array().unwrap().len() >= 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn layout_mode_single_and_double_accept_configuration() {
+        for mode in [LayoutMode::Single, LayoutMode::Double] {
+            let dir = temp_dir(&format!("layout-{mode:?}"));
+            let pages: &[Option<&[&str]>] = &[Some(&["A simple single column line."]), None];
+            let pdf = write_pdf(&dir, "book.pdf", pages);
+            let out_dir = dir.join("out");
+            let mut config = ConversionConfig::default();
+            config.output_dir = Some(out_dir.to_string_lossy().into_owned());
+            config.layout_mode = mode;
+            let (tx, _rx) = crossbeam_channel::unbounded();
+            let mut pipeline = ConversionPipeline::new(config, tx, CancellationToken::new());
+            let outcome = pipeline.run_task("task-mode", &pdf).unwrap();
+            let chapters = chapter_xhtml_texts(&outcome.output_path);
+            assert!(chapters.iter().any(|c| c.contains("A simple single column line.")));
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 
     #[test]

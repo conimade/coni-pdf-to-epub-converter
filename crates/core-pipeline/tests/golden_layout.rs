@@ -1,0 +1,526 @@
+//! V1.1 golden-sample regression tests and layout performance benchmark.
+//!
+//! Four representative sample classes are synthesized as real minimal PDFs
+//! (or PageIR for OCR-heavy scans) so the suite runs without external fixture
+//! files:
+//! 1. single-column novel (headers/footers, cross-page paragraph, chapters);
+//! 2. two-column academic paper (title + columns reading order);
+//! 3. technical book with an indented monospace code block;
+//! 4. scanned image/text PDF driven through the OCR adapter.
+//!
+//! A 300-page vector PageIR benchmark asserts the layout reconstruction budget
+//! (`<= 1.5s`).
+
+use std::io::{Cursor, Read};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use core_pipeline::model::{ConversionConfig, ConversionMode, LayoutMode};
+use core_pipeline::pipeline::{
+    CancellationToken, ConversionPipeline, OcrBackend, PipelineEvent,
+};
+use core_pipeline::error::Result as PipelineResult;
+use core_pipeline::ocr_engine::{OcrPageResult, OcrTextBox};
+use layout_ir::{
+    reconstruct_pages, ExtractSource, NormRect, PageIR, RawElement, SemanticBlock, TextSpan,
+};
+use pdfium_render::prelude::PdfPage;
+
+// ---------------------------------------------------------------- PDF helper
+
+fn pdf_escape(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('(', "\\(")
+        .replace(')', "\\)")
+}
+
+/// Build a minimal valid PDF (612x792) where each page stream may reference
+/// `/F1` (Helvetica) and `/F2` (Courier).
+fn build_pdf(streams: &[String]) -> Vec<u8> {
+    let page_count = streams.len();
+    // Objects: 1 catalog, 2 pages, 3 F1, 4 F2, then page/content pairs.
+    let first_page_obj = 5usize;
+    let mut objects: Vec<String> = Vec::new();
+    objects.push("<< /Type /Catalog /Pages 2 0 R >>".to_string());
+    let kids: Vec<String> = (0..page_count)
+        .map(|i| format!("{} 0 R", first_page_obj + i * 2))
+        .collect();
+    objects.push(format!(
+        "<< /Type /Pages /Kids [{}] /Count {} >>",
+        kids.join(" "),
+        page_count
+    ));
+    objects.push(
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+            .to_string(),
+    );
+    objects.push(
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>"
+            .to_string(),
+    );
+    for (i, stream) in streams.iter().enumerate() {
+        let page_obj = first_page_obj + i * 2;
+        let content_obj = page_obj + 1;
+        objects.push(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents {} 0 R >>",
+            content_obj
+        ));
+        objects.push(format!(
+            "<< /Length {} >>\nstream\n{}endstream",
+            stream.len(),
+            stream
+        ));
+    }
+    let mut out = String::from("%PDF-1.4\n%\u{00E2}\u{00E3}\u{00CF}\u{00D3}\n");
+    let mut offsets: Vec<usize> = Vec::new();
+    for (idx, body) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.push_str(&format!("{} 0 obj\n{}\nendobj\n", idx + 1, body));
+    }
+    let xref_pos = out.len();
+    out.push_str(&format!("xref\n0 {}\n", objects.len() + 1));
+    out.push_str("0000000000 65535 f \n");
+    for off in &offsets {
+        out.push_str(&format!("{:010} 00000 n \n", off));
+    }
+    out.push_str(&format!(
+        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
+        objects.len() + 1,
+        xref_pos
+    ));
+    out.into_bytes()
+}
+
+fn text(x: f32, y: f32, s: &str) -> String {
+    format!("1 0 0 1 {x} {y} Tm\n({}) Tj\n", pdf_escape(s))
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "coni-golden-{}-{}-{}",
+        tag,
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+struct EpubOutput {
+    chapters: Vec<String>,
+    nav: String,
+    warnings: Vec<String>,
+}
+
+fn read_epub_chapters(path: &Path) -> EpubOutput {
+    let data = std::fs::read(path).unwrap();
+    let mut archive = zip::ZipArchive::new(Cursor::new(data)).unwrap();
+    let mut chapters: Vec<(String, String)> = Vec::new();
+    let mut nav = String::new();
+    for i in 0..archive.len() {
+        let mut f = archive.by_index(i).unwrap();
+        let name = f.name().to_string();
+        let mut buf = String::new();
+        f.read_to_string(&mut buf).unwrap();
+        if name.starts_with("OEBPS/text/chapter-") && name.ends_with(".xhtml") {
+            chapters.push((name, buf));
+        } else if name == "OEBPS/nav.xhtml" {
+            nav = buf;
+        }
+    }
+    chapters.sort_by(|a, b| a.0.cmp(&b.0));
+    EpubOutput {
+        chapters: chapters.into_iter().map(|(_, x)| x).collect(),
+        nav,
+        warnings: Vec::new(),
+    }
+}
+
+fn convert_streams(tag: &str, streams: &[String], configure: impl FnOnce(&mut ConversionConfig)) -> EpubOutput {
+    let dir = temp_dir(tag);
+    let pdf = dir.join("sample.pdf");
+    std::fs::write(&pdf, build_pdf(streams)).unwrap();
+    let out_dir = dir.join("out");
+    let mut config = ConversionConfig::default();
+    config.output_dir = Some(out_dir.to_string_lossy().into_owned());
+    configure(&mut config);
+    let (tx, _rx) = crossbeam_channel::unbounded::<PipelineEvent>();
+    let mut pipeline = ConversionPipeline::new(config, tx, CancellationToken::new());
+    let outcome = pipeline.run_task("golden", &pdf).unwrap();
+    let mut out = read_epub_chapters(&outcome.output_path);
+    out.warnings = outcome.warnings;
+    let _ = std::fs::remove_dir_all(&dir);
+    out
+}
+
+// ---------------------------------------------------------------- 1. Novel
+
+#[test]
+fn golden_single_column_novel_headers_footers_and_cross_page_stitching() {
+    let page1 = format!(
+        "BT\n/F1 12 Tf\n{}\n/F1 22 Tf\n{}\n/F1 12 Tf\n{}\n{}\n{}\n{}\nET\n",
+        text(220.0, 760.0, "THE GOLDEN NOVEL"), // repeated header
+        text(180.0, 735.0, "Chapter One"),
+        text(72.0, 700.0, "It was a bright cold day in April, and the clocks were"),
+        text(72.0, 684.0, "striking thirteen. Winston Smith slipped quickly through"),
+        text(72.0, 668.0, "the glass doors of Victory Mansions, and then"),
+        text(290.0, 30.0, "- 1 -"),
+    );
+    let page2 = format!(
+        "BT\n/F1 12 Tf\n{}\n{}\n{}\n{}\n{}\n{}\nET\n",
+        text(220.0, 760.0, "THE GOLDEN NOVEL"),
+        text(72.0, 700.0, "the story continued without any pause, and the clocks"),
+        text(72.0, 684.0, "struck thirteen as if nothing had changed."),
+        text(72.0, 668.0, "A new paragraph begins here."),
+        text(290.0, 30.0, "- 2 -"),
+        text(72.0, 100.0, "The final line of the first chapter."),
+    );
+    let page3 = format!(
+        "BT\n/F1 12 Tf\n{}\n/F1 22 Tf\n{}\n/F1 12 Tf\n{}\n{}\nET\n",
+        text(220.0, 760.0, "THE GOLDEN NOVEL"),
+        text(180.0, 735.0, "Chapter Two"),
+        text(72.0, 700.0, "The second chapter began quietly."),
+        text(290.0, 30.0, "- 3 -"),
+    );
+    let out = convert_streams("novel", &[page1, page2, page3], |_| {});
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    // Two H1 chapter headings -> two chapter documents + nav entries.
+    assert_eq!(out.chapters.len(), 2, "{:?}", out.chapters);
+    assert!(out.nav.contains("Chapter One"), "{}", out.nav);
+    assert!(out.nav.contains("Chapter Two"), "{}", out.nav);
+    let all = out.chapters.join("\n");
+    // Repeated header and varied page-number formats are removed.
+    assert!(!all.contains("THE GOLDEN NOVEL"), "{all}");
+    for marker in ["- 1 -", "- 2 -", "- 3 -"] {
+        assert!(!all.contains(marker), "page number leaked: {marker}\n{all}");
+    }
+    // Cross-page paragraph stitching: page 1's trailing "and then" joins
+    // page 2's opening line with a single space.
+    assert!(
+        all.contains("and then the story continued without any pause"),
+        "{all}"
+    );
+    assert!(
+        all.contains("A new paragraph begins here."),
+        "{all}"
+    );
+    assert!(
+        all.contains("The second chapter began quietly."),
+        "{all}"
+    );
+}
+
+// ---------------------------------------------------------------- 2. Paper
+
+#[test]
+fn golden_two_column_paper_keeps_left_then_right_reading_order() {
+    let page1 = format!(
+        "BT\n/F1 12 Tf\n{}\n{}\n/F1 22 Tf\n{}\n/F1 12 Tf\n{}\n{}\n{}\n{}\nET\n",
+        text(220.0, 760.0, "JOURNAL OF LAYOUT"),
+        text(290.0, 30.0, "- 1 -"),
+        text(150.0, 730.0, "A Study of Column Order"),
+        text(50.0, 690.0, "Left column alpha line one."),
+        text(50.0, 674.0, "Left column beta line two."),
+        text(330.0, 690.0, "Right column gamma line one."),
+        text(330.0, 674.0, "Right column delta line two."),
+    );
+    let page2 = format!(
+        "BT\n/F1 12 Tf\n{}\n{}\n{}\n{}\nET\n",
+        text(220.0, 760.0, "JOURNAL OF LAYOUT"),
+        text(50.0, 690.0, "Left second page epsilon."),
+        text(330.0, 690.0, "Right second page zeta."),
+        text(290.0, 30.0, "- 2 -"),
+    );
+    let out = convert_streams("paper", &[page1, page2], |_| {});
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let all = out.chapters.join("\n");
+    assert!(!all.contains("JOURNAL OF LAYOUT"), "{all}");
+    assert!(!all.contains("- 1 -") && !all.contains("- 2 -"), "{all}");
+    let pos = |s: &str| all.find(s).unwrap_or_else(|| panic!("missing {s}\n{all}"));
+    assert!(pos("A Study of Column Order") < pos("Left column alpha line one."));
+    assert!(pos("Left column alpha line one.") < pos("Left column beta line two."));
+    assert!(pos("Left column beta line two.") < pos("Right column gamma line one."));
+    assert!(pos("Right column gamma line one.") < pos("Right column delta line two."));
+    assert!(pos("Right column delta line two.") < pos("Left second page epsilon."));
+    assert!(pos("Left second page epsilon.") < pos("Right second page zeta."));
+}
+
+// ---------------------------------------------------------------- 3. Tech book
+
+#[test]
+fn golden_technical_book_preserves_code_block_indentation() {
+    let page = format!(
+        "BT\n/F1 22 Tf\n{}\n/F1 12 Tf\n{}\n/F2 10 Tf\n{}\n{}\n{}\n{}\n{}\n{}\nET\n",
+        text(150.0, 735.0, "Chapter 1 Rust"),
+        text(72.0, 700.0, "The following program prints a value."),
+        text(72.0, 670.0, "fn main() {"),
+        text(96.0, 656.0, "let x = 1;"),
+        text(96.0, 642.0, "if x > 0 {"),
+        text(120.0, 628.0, "println!(\"ok\");"),
+        text(96.0, 614.0, "}"),
+        text(72.0, 600.0, "}"),
+    );
+    let out = convert_streams("tech", &[page], |_| {});
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    assert_eq!(out.chapters.len(), 1, "{:?}", out.chapters);
+    let html = &out.chapters[0];
+    assert!(html.contains("The following program prints a value."), "{html}");
+    assert!(html.contains("<pre><code>"), "code block missing: {html}");
+    let expected_code = "fn main() {\n    let x = 1;\n    if x &gt; 0 {\n        println!(&quot;ok&quot;);\n    }\n}</code></pre>";
+    assert!(
+        html.contains(expected_code),
+        "code indentation/newlines wrong:\n{html}\nexpected:\n{expected_code}"
+    );
+    // The paragraph before the code block stays outside <pre>.
+    let paragraph_pos = html.find("The following program prints a value.").unwrap();
+    let code_pos = html.find("<pre><code>").unwrap();
+    assert!(paragraph_pos < code_pos, "{html}");
+}
+
+// ---------------------------------------------------------------- 4. Scanned
+
+struct GoldenScannedOcr {
+    call: AtomicUsize,
+}
+
+impl OcrBackend for GoldenScannedOcr {
+    fn recognize_page(&mut self, _page: &PdfPage, dpi: u32) -> PipelineResult<OcrPageResult> {
+        let idx = self.call.fetch_add(1, Ordering::SeqCst) + 1;
+        // Page geometry in raster pixels for the requested DPI.
+        let w = 612.0 * dpi as f32 / 72.0;
+        let h = 792.0 * dpi as f32 / 72.0;
+        let r = |fx0: f32, fy0: f32, fx1: f32, fy1: f32| -> (f32, f32, f32, f32) {
+            (fx0 * w, fy0 * h, fx1 * w, fy1 * h)
+        };
+        let mut boxes = Vec::new();
+        let mut push = |rect: (f32, f32, f32, f32), text: String| {
+            boxes.push(OcrTextBox {
+                x0: rect.0,
+                y0: rect.1,
+                x1: rect.2,
+                y1: rect.3,
+                text,
+                confidence: 0.98,
+            });
+        };
+        push(r(0.22, 0.025, 0.78, 0.05), "SCANNED HANDBOOK".into());
+        if idx == 1 {
+            push(
+                r(0.10, 0.18, 0.90, 0.205),
+                "First scanned paragraph line on page one.".into(),
+            );
+            // Slight box-height jitter (0.18..0.205 vs 0.215..0.242) exercises
+            // the OCR line-height stabilization.
+            push(
+                r(0.10, 0.215, 0.90, 0.242),
+                "Second line continues the scanned text.".into(),
+            );
+        } else {
+            push(
+                r(0.10, 0.18, 0.90, 0.205),
+                "Second page scanned text is here.".into(),
+            );
+        }
+        push(r(0.47, 0.955, 0.53, 0.98), format!("- {idx} -"));
+        let text = boxes
+            .iter()
+            .map(|b| b.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        Ok(OcrPageResult { text, boxes })
+    }
+}
+
+#[test]
+fn golden_scanned_pdf_through_ocr_adapter_filters_margins() {
+    let dir = temp_dir("scan");
+    let pdf = dir.join("scan.pdf");
+    // Blank vector pages, forced through OCR.
+    std::fs::write(&pdf, build_pdf(&[String::new(), String::new()])).unwrap();
+    let out_dir = dir.join("out");
+    let mut config = ConversionConfig::default();
+    config.output_dir = Some(out_dir.to_string_lossy().into_owned());
+    config.mode = ConversionMode::ForceOcr;
+    config.ocr_dpi = 72;
+    config.layout_mode = LayoutMode::Auto;
+    let (tx, _rx) = crossbeam_channel::unbounded::<PipelineEvent>();
+    let backend = GoldenScannedOcr {
+        call: AtomicUsize::new(0),
+    };
+    let mut pipeline = ConversionPipeline::with_ocr_backend(
+        config,
+        tx,
+        CancellationToken::new(),
+        Box::new(backend),
+    );
+    let outcome = pipeline.run_task("golden-scan", &pdf).unwrap();
+    assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+    let out = read_epub_chapters(&outcome.output_path);
+    let all = out.chapters.join("\n");
+    assert!(!all.contains("SCANNED HANDBOOK"), "{all}");
+    assert!(!all.contains("- 1 -") && !all.contains("- 2 -"), "{all}");
+    assert!(all.contains("First scanned paragraph line on page one."), "{all}");
+    assert!(all.contains("Second line continues the scanned text."), "{all}");
+    assert!(all.contains("Second page scanned text is here."), "{all}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ocr_adapter_illustration_filter_drops_text_inside_image_regions() {
+    use core_pipeline::ocr_adapter::{ocr_result_to_page_ir, OcrPageDims};
+    let dims = OcrPageDims::from_points(600.0, 800.0, 72);
+    let result = OcrPageResult {
+        text: String::new(),
+        boxes: vec![
+            OcrTextBox {
+                x0: 50.0,
+                y0: 100.0,
+                x1: 500.0,
+                y1: 130.0,
+                text: "Body text on scanned page.".into(),
+                confidence: 0.99,
+            },
+            OcrTextBox {
+                x0: 150.0,
+                y0: 300.0,
+                x1: 400.0,
+                y1: 330.0,
+                text: "GARBAGE IN FIGURE".into(),
+                confidence: 0.60,
+            },
+        ],
+    };
+    let image = layout_ir::ImageRegion {
+        bbox: NormRect::new(0.15, 0.30, 0.75, 0.60),
+        image_id: "img-1".into(),
+    };
+    let page = ocr_result_to_page_ir(&result, dims, 0, &[image]);
+    let texts: Vec<&str> = page.spans().map(|s| s.text.as_str()).collect();
+    assert_eq!(texts, vec!["Body text on scanned page."]);
+}
+
+// ---------------------------------------------------------------- 5. Perf
+
+fn synthetic_two_column_page(page_index: usize) -> PageIR {
+    let mut elements = Vec::new();
+    let push_span = |elements: &mut Vec<RawElement>,
+                     text: String,
+                     x0: f32,
+                     y0: f32,
+                     x1: f32,
+                     y1: f32,
+                     font_size: f32| {
+        elements.push(RawElement::TextSpan(TextSpan {
+            text,
+            bbox: NormRect::new(x0, y0, x1, y1),
+            font_size,
+            is_bold: false,
+            is_monospace: false,
+            font_name: "Times".into(),
+            source: ExtractSource::Vector,
+        }));
+    };
+    // Running header + page number (exercises header/footer filtering).
+    push_span(
+        &mut elements,
+        "PROCEEDINGS OF THE LAYOUT SOCIETY".into(),
+        0.25,
+        0.03,
+        0.75,
+        0.045,
+        10.0,
+    );
+    push_span(
+        &mut elements,
+        format!("- {} -", page_index + 1),
+        0.46,
+        0.96,
+        0.54,
+        0.975,
+        10.0,
+    );
+    if page_index % 20 == 0 {
+        push_span(
+            &mut elements,
+            format!("Section {} Introduction", page_index / 20 + 1),
+            0.2,
+            0.06,
+            0.8,
+            0.095,
+            20.0,
+        );
+    }
+    for col in 0..2 {
+        let x0 = if col == 0 { 0.08 } else { 0.53 };
+        let x1 = if col == 0 { 0.47 } else { 0.92 };
+        for line in 0..22 {
+            let y0 = 0.13 + line as f32 * 0.035;
+            if y0 > 0.90 {
+                break;
+            }
+            push_span(
+                &mut elements,
+                format!(
+                    "Column {} line {} of page {} with representative body text for layout analysis.",
+                    col + 1,
+                    line + 1,
+                    page_index + 1
+                ),
+                x0,
+                y0,
+                x1,
+                y0 + 0.02,
+                12.0,
+            );
+        }
+    }
+    PageIR {
+        page_index,
+        width_pt: 612.0,
+        height_pt: 792.0,
+        elements,
+    }
+}
+
+#[test]
+fn performance_300_page_vector_layout_reconstruction_within_budget() {
+    let pages: Vec<PageIR> = (0..300).map(synthetic_two_column_page).collect();
+    let start = Instant::now();
+    let layout = reconstruct_pages(&pages, LayoutMode::Auto);
+    let elapsed = start.elapsed();
+    assert!(layout.ast.blocks.len() > 300, "suspiciously few blocks");
+    assert!(layout.profiler.body_font_size > 0.0);
+    // Sanity check reading order of the first page: left column before right.
+    let texts: Vec<String> = layout
+        .ast
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            SemanticBlock::Paragraph { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    let joined = texts.join("\n");
+    let left = joined.find("Column 1 line 1 of page 1").unwrap();
+    let right = joined.find("Column 2 line 1 of page 1").unwrap();
+    assert!(left < right, "two-column order broken");
+    assert!(
+        elapsed.as_secs_f64() <= 1.5,
+        "300-page layout reconstruction took {:.3}s (budget 1.5s)",
+        elapsed.as_secs_f64()
+    );
+}
+
+#[test]
+fn synthetic_page_ir_example_is_well_formed() {
+    let page = synthetic_two_column_page(0);
+    assert!(!page.elements.is_empty());
+    for span in page.spans() {
+        assert!(span.bbox.x0 >= 0.0 && span.bbox.x1 <= 1.0);
+        assert!(span.bbox.y0 >= 0.0 && span.bbox.y1 <= 1.0);
+    }
+}
