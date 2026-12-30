@@ -3,7 +3,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::geom::NormRect;
-use crate::ir::{ExtractSource, PageIR, PhysicalLine, RawElement, TextSpan};
+use crate::ir::{
+    ExtractSource, LineOrientation, PageIR, PhysicalLine, RawElement, RuleLine, TextSpan,
+};
 
 /// How aggressively layout analysis may split columns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -181,6 +183,9 @@ fn make_line_from_spans(group: &[&TextSpan]) -> Option<PhysicalLine> {
         column_id: 0,
         column_left: bbox.x0,
         column_right: bbox.x1,
+        has_wide_gap: false,
+        is_footnote: false,
+        is_margin_note: false,
     })
 }
 
@@ -226,7 +231,20 @@ fn join_fragments(prev: &str, next: &str) -> String {
 /// Sort all text spans of a page into reading order and return physical lines
 /// annotated with their column bounds/IDs.
 pub fn sort_page_spans(spans: &[&TextSpan], page_width: f32, mode: LayoutMode) -> Vec<PhysicalLine> {
-    let mut lines = build_physical_lines(spans);
+    let owned: Vec<TextSpan> = spans.iter().map(|s| (*s).clone()).collect();
+    sort_owned_spans(owned, page_width, mode, None, None)
+}
+
+fn sort_owned_spans(
+    mut spans: Vec<TextSpan>,
+    page_width: f32,
+    mode: LayoutMode,
+    forced_gutter: Option<f32>,
+    gutter_prior: Option<f32>,
+) -> Vec<PhysicalLine> {
+    merge_drop_caps(&mut spans);
+    let refs: Vec<&TextSpan> = spans.iter().collect();
+    let mut lines = build_physical_lines(&refs);
     if lines.is_empty() {
         return lines;
     }
@@ -241,11 +259,26 @@ pub fn sort_page_spans(spans: &[&TextSpan], page_width: f32, mode: LayoutMode) -
         LayoutMode::Auto | LayoutMode::Double => {
             let mut next_col = 0usize;
             let mut out = Vec::with_capacity(lines.len());
+            // Asymmetric narrow side columns are pulled out before XY-cut so
+            // they are never merged into main-column rows.
+            let margin_lines = extract_narrow_margin(&mut lines, page_rect);
             // Double mode still uses the same recursive algorithm; gutter split
             // is prioritized because horizontal large gaps are only taken when
             // no valid gutter exists inside the current region.
-            xy_cut(&mut lines, page_rect, &mut next_col, &mut out, mode);
+            xy_cut(
+                &mut lines,
+                page_rect,
+                &mut next_col,
+                &mut out,
+                mode,
+                forced_gutter,
+                gutter_prior,
+            );
             lines = out;
+            mark_narrow_margin_columns(&mut lines);
+            if !margin_lines.is_empty() {
+                lines.extend(margin_lines);
+            }
         }
         LayoutMode::Raw => {
             // Keep incoming order (V1.0 raw mode is handled by the caller).
@@ -256,10 +289,348 @@ pub fn sort_page_spans(spans: &[&TextSpan], page_width: f32, mode: LayoutMode) -
     lines
 }
 
+/// Merge drop-cap spans into the first body line to their right.
+///
+/// A drop cap is a single-character span at least 1.8× the body font size with
+/// 2–3 body rows aligned immediately to its right. Its character is prepended
+/// to the right-hand first line, which inherits the body font size so it is
+/// never misclassified as a heading.
+fn merge_drop_caps(spans: &mut Vec<TextSpan>) {
+    if spans.len() < 3 {
+        return;
+    }
+    let body_fs = span_body_font_size(spans);
+    if body_fs <= 0.0 {
+        return;
+    }
+    let mut caps: Vec<usize> = Vec::new();
+    for (i, s) in spans.iter().enumerate() {
+        let trimmed = s.text.trim();
+        let mut chars = trimmed.chars();
+        let single = matches!((chars.next(), chars.next()), (Some(c), None) if !c.is_whitespace());
+        if single && s.font_size >= body_fs * 1.8 {
+            caps.push(i);
+        }
+    }
+    if caps.is_empty() {
+        return;
+    }
+    let mut remove: Vec<usize> = Vec::new();
+    let mut edits: Vec<(usize, String, f32)> = Vec::new();
+    for cap_idx in caps {
+        let cap = spans[cap_idx].clone();
+        let cap_char = cap.text.trim().chars().next().unwrap();
+        // Collect spans to the right of the cap whose vertical center lies
+        // inside the drop-cap band and whose left edge aligns near cap.x1.
+        let mut rows: Vec<f32> = Vec::new();
+        let mut candidates: Vec<(usize, f32, f32)> = Vec::new(); // (idx, y0, x0)
+        for (i, s) in spans.iter().enumerate() {
+            if i == cap_idx || s.text.trim().is_empty() {
+                continue;
+            }
+            let cy = s.bbox.center_y();
+            if cy < cap.bbox.y0 || cy > cap.bbox.y1 {
+                continue;
+            }
+            if s.bbox.x0 < cap.bbox.x1 - 0.02 || s.bbox.x0 > cap.bbox.x1 + 0.12 {
+                continue;
+            }
+            let mut is_new_row = true;
+            for r in &rows {
+                let tol = s.bbox.height().min(cap.bbox.height()).max(1e-4) * 0.5;
+                if (cy - *r).abs() < tol {
+                    is_new_row = false;
+                    break;
+                }
+            }
+            if is_new_row {
+                rows.push(cy);
+            }
+            candidates.push((i, s.bbox.y0, s.bbox.x0));
+        }
+        if !(2..=3).contains(&rows.len()) {
+            continue;
+        }
+        // Check left edges of the row-leading spans are aligned (within 0.03).
+        let mut leading: Vec<(usize, f32, f32)> = Vec::new();
+        for &(idx, y0, x0) in &candidates {
+            let cy = spans[idx].bbox.center_y();
+            let has_other_left = candidates.iter().any(|&(j, _, ox0)| {
+                j != idx && (spans[j].bbox.center_y() - cy).abs() < 0.004 && ox0 < x0
+            });
+            if !has_other_left {
+                leading.push((idx, y0, x0));
+            }
+        }
+        if leading.len() < 2 {
+            continue;
+        }
+        let min_x0 = leading.iter().map(|(_, _, x)| *x).fold(f32::INFINITY, f32::min);
+        let max_x0 = leading.iter().map(|(_, _, x)| *x).fold(f32::NEG_INFINITY, f32::max);
+        if max_x0 - min_x0 > 0.03 {
+            continue;
+        }
+        leading.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        let (first_idx, _, _) = leading[0];
+        let new_text = format!("{cap_char}{}", spans[first_idx].text.trim_start());
+        edits.push((first_idx, new_text, body_fs));
+        remove.push(cap_idx);
+    }
+    for (idx, text, fs) in edits {
+        spans[idx].text = text;
+        spans[idx].font_size = fs;
+    }
+    remove.sort_unstable();
+    remove.dedup();
+    for idx in remove.into_iter().rev() {
+        spans.remove(idx);
+    }
+}
+
+fn span_body_font_size(spans: &[TextSpan]) -> f32 {
+    let mut buckets: std::collections::HashMap<i32, usize> = std::collections::HashMap::new();
+    for s in spans {
+        if s.font_size <= 0.0 || !s.font_size.is_finite() {
+            continue;
+        }
+        let key = (s.font_size * 2.0).round() as i32;
+        *buckets.entry(key).or_default() += s.text.chars().count().max(1);
+    }
+    buckets
+        .into_iter()
+        .max_by_key(|(k, c)| (*c, *k))
+        .map(|(k, _)| k as f32 / 2.0)
+        .unwrap_or(12.0)
+}
+
+/// Pull out a narrow side column (width ratio < 0.38) before XY-cut so it is
+/// never merged with main-column rows; lines are flagged `is_margin_note`.
+fn extract_narrow_margin(lines: &mut Vec<PhysicalLine>, rect: NormRect) -> Vec<PhysicalLine> {
+    if lines.len() < 2 {
+        return Vec::new();
+    }
+    const STEPS: usize = 160;
+    let lo = rect.x0.max(0.30);
+    let hi = rect.x1.min(0.92);
+    if hi <= lo {
+        return Vec::new();
+    }
+    let mut counts = vec![0usize; STEPS + 1];
+    for l in lines.iter() {
+        let a = l.bbox.x0.max(lo);
+        let b = l.bbox.x1.min(hi);
+        if b <= a {
+            continue;
+        }
+        for (k, c) in counts.iter_mut().enumerate() {
+            let x = lo + (hi - lo) * k as f32 / STEPS as f32;
+            if x >= a && x <= b {
+                *c += 1;
+            }
+        }
+    }
+    // Find widest zero-coverage run.
+    let mut best: Option<(usize, usize)> = None;
+    let mut k = 0usize;
+    while k <= STEPS {
+        if counts[k] == 0 {
+            let s = k;
+            while k <= STEPS && counts[k] == 0 {
+                k += 1;
+            }
+            let e = k - 1;
+            if best.map(|(bs, be)| e - s > be - bs).unwrap_or(true) {
+                best = Some((s, e));
+            }
+        } else {
+            k += 1;
+        }
+    }
+    let Some((s, e)) = best else {
+        return Vec::new();
+    };
+    let gx = lo + (hi - lo) * (s as f32 + e as f32) * 0.5 / STEPS as f32;
+    let (left, right): (Vec<PhysicalLine>, Vec<PhysicalLine>) =
+        lines.drain(..).partition(|l| l.bbox.center_x() < gx);
+    if left.is_empty() || right.is_empty() {
+        *lines = left;
+        lines.extend(right);
+        return Vec::new();
+    }
+    let width = |v: &[PhysicalLine]| {
+        let x0 = v.iter().map(|l| l.bbox.x0).fold(f32::INFINITY, f32::min);
+        let x1 = v.iter().map(|l| l.bbox.x1).fold(f32::NEG_INFINITY, f32::max);
+        (x1 - x0).max(0.0)
+    };
+    let lw = width(&left);
+    let rw = width(&right);
+    let ratio = lw.min(rw) / lw.max(rw).max(1e-4);
+    if ratio >= 0.38 {
+        *lines = left;
+        lines.extend(right);
+        return Vec::new();
+    }
+    let (mut main, mut margin) = if lw < rw {
+        (right, left)
+    } else {
+        (left, right)
+    };
+    main.sort_by(|a, b| {
+        a.bbox
+            .y0
+            .partial_cmp(&b.bbox.y0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    margin.sort_by(|a, b| {
+        a.bbox
+            .y0
+            .partial_cmp(&b.bbox.y0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    for l in margin.iter_mut() {
+        l.is_margin_note = true;
+    }
+    *lines = main;
+    margin
+}
+
+fn mark_narrow_margin_columns(lines: &mut [PhysicalLine]) {
+    let mut bounds: std::collections::HashMap<usize, (f32, f32)> =
+        std::collections::HashMap::new();
+    for l in lines.iter() {
+        let e = bounds
+            .entry(l.column_id)
+            .or_insert((f32::INFINITY, f32::NEG_INFINITY));
+        e.0 = e.0.min(l.bbox.x0);
+        e.1 = e.1.max(l.bbox.x1);
+    }
+    if bounds.len() != 2 {
+        return;
+    }
+    let mut cols: Vec<(usize, f32)> = bounds
+        .into_iter()
+        .map(|(id, (x0, x1))| (id, (x1 - x0).max(0.0)))
+        .collect();
+    cols.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    let narrow_id = cols[0].0;
+    let max_w = cols[1].1;
+    if max_w > 0.0 && cols[0].1 / max_w < 0.38 {
+        for l in lines.iter_mut() {
+            if l.column_id == narrow_id {
+                l.is_margin_note = true;
+            }
+        }
+    }
+}
+
 /// Convenience: extract spans from a `PageIR` and sort into physical lines.
 pub fn sort_page(page: &PageIR, mode: LayoutMode) -> Vec<PhysicalLine> {
+    sort_page_with_prior(page, mode, None)
+}
+
+/// Full page sort honouring vector rule lines (header/footnote bands, hard
+/// vertical column dividers) and an optional whole-book gutter prior.
+pub fn sort_page_with_prior(
+    page: &PageIR,
+    mode: LayoutMode,
+    gutter_prior: Option<f32>,
+) -> Vec<PhysicalLine> {
+    let all_spans: Vec<TextSpan> = page.spans().cloned().collect();
+    if all_spans.is_empty() {
+        return Vec::new();
+    }
+    let body_fs = span_body_font_size(&all_spans);
+
+    // ---- Horizontal vector rule isolation -------------------------------
+    let mut top_rule_ys: Vec<f32> = Vec::new();
+    let mut bottom_rule_ys: Vec<f32> = Vec::new();
+    let mut forced_gutter: Option<f32> = None;
+    for RuleLine { bbox, orientation } in &page.rule_lines {
+        match orientation {
+            LineOrientation::Horizontal => {
+                let y = bbox.center_y();
+                if y <= 0.12 {
+                    top_rule_ys.push(y);
+                } else if bbox.y0 >= 0.72 {
+                    bottom_rule_ys.push(bbox.y0.min(bbox.center_y()));
+                }
+            }
+            LineOrientation::Vertical => {
+                let x = bbox.center_x();
+                if (0.38..=0.62).contains(&x) && forced_gutter.is_none() {
+                    forced_gutter = Some(x);
+                }
+            }
+        }
+    }
+
+    let mut body_spans: Vec<TextSpan> = Vec::new();
+    let mut footnote_spans: Vec<TextSpan> = Vec::new();
+    for span in all_spans {
+        // Header band above a top rule is dropped.
+        if top_rule_ys
+            .iter()
+            .any(|y| span.bbox.y1 <= *y + 0.004)
+        {
+            continue;
+        }
+        // Text below a bottom rule with footnote-sized type goes to the
+        // footnote extractor (never merged into body prose).
+        let below_bottom = bottom_rule_ys.iter().any(|y| span.bbox.y0 >= *y - 0.004);
+        let small_bottom = span.bbox.y0 >= 0.86 && span.font_size <= body_fs * 0.88;
+        if (below_bottom && span.font_size <= body_fs * 0.96) || small_bottom {
+            footnote_spans.push(span);
+            continue;
+        }
+        body_spans.push(span);
+    }
+
+    let mut lines = sort_owned_spans(
+        body_spans,
+        page.width_pt,
+        mode,
+        forced_gutter,
+        gutter_prior,
+    );
+
+    if !footnote_spans.is_empty() {
+        let refs: Vec<&TextSpan> = footnote_spans.iter().collect();
+        let mut fn_lines = build_physical_lines(&refs);
+        fn_lines.sort_by(|a, b| {
+            a.bbox
+                .y0
+                .partial_cmp(&b.bbox.y0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    a.bbox
+                        .x0
+                        .partial_cmp(&b.bbox.x0)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        });
+        for l in fn_lines.iter_mut() {
+            l.is_footnote = true;
+            l.column_left = page_rect_left(l);
+            l.column_right = page_rect_right(l);
+        }
+        lines.extend(fn_lines);
+    }
+    lines
+}
+
+fn page_rect_left(l: &PhysicalLine) -> f32 {
+    l.bbox.x0
+}
+
+fn page_rect_right(l: &PhysicalLine) -> f32 {
+    l.bbox.x1
+}
+
+/// Detect the vertical gutter center of a single page (for Pass 1 profiling).
+pub fn page_gutter_center(page: &PageIR) -> Option<f32> {
     let spans: Vec<&TextSpan> = page.spans().collect();
-    sort_page_spans(&spans, page.width_pt, mode)
+    let lines = build_physical_lines(&spans);
+    find_vertical_gutter(&lines, NormRect::unit())
 }
 
 fn sort_single_column(lines: &mut Vec<PhysicalLine>, rect: NormRect) {
@@ -341,12 +712,15 @@ fn median_line_height(lines: &[PhysicalLine]) -> f32 {
     hs[hs.len() / 2]
 }
 
+#[allow(clippy::too_many_arguments)]
 fn xy_cut(
     lines: &mut Vec<PhysicalLine>,
     rect: NormRect,
     next_col: &mut usize,
     out: &mut Vec<PhysicalLine>,
     mode: LayoutMode,
+    forced_gutter: Option<f32>,
+    gutter_prior: Option<f32>,
 ) {
     if lines.is_empty() {
         return;
@@ -360,14 +734,28 @@ fn xy_cut(
 
     // 1. Vertical gutter split in the center region (auto/double modes).
     if mode != LayoutMode::Single {
-        if let Some(gutter_x) = find_vertical_gutter(lines, rect) {
+        let gutter = forced_gutter.filter(|gx| *gx >= rect.x0 && *gx <= rect.x1).or_else(|| {
+            find_vertical_gutter_with_prior(lines, rect, gutter_prior)
+        });
+        if let Some(gutter_x) = gutter {
+            let forced = forced_gutter.is_some();
             let mut left: Vec<PhysicalLine> = Vec::new();
             let mut right: Vec<PhysicalLine> = Vec::new();
             let mut spanners: Vec<PhysicalLine> = Vec::new();
             let eps = 1e-4;
             for l in lines.drain(..) {
                 if l.bbox.x0 < gutter_x - eps && l.bbox.x1 > gutter_x + eps {
-                    spanners.push(l);
+                    if forced {
+                        // Vertical rule hard split: crossing lines follow
+                        // their horizontal center.
+                        if l.bbox.center_x() < gutter_x {
+                            left.push(l);
+                        } else {
+                            right.push(l);
+                        }
+                    } else {
+                        spanners.push(l);
+                    }
                 } else if l.bbox.center_x() < gutter_x {
                     left.push(l);
                 } else {
@@ -406,14 +794,30 @@ fn xy_cut(
                     let right_rect = rect_with_x(rect, gutter_x, rect.x1);
                     if !top.is_empty() {
                         let top_rect = rect_with_y(rect, rect.y0, col_top.max(rect.y0));
-                        xy_cut(&mut top, top_rect, next_col, out, mode);
+                        xy_cut(&mut top, top_rect, next_col, out, mode, None, None);
                     }
-                    xy_cut(&mut left, left_rect, next_col, out, mode);
-                    xy_cut(&mut right, right_rect, next_col, out, mode);
+                    xy_cut(
+                        &mut left,
+                        left_rect,
+                        next_col,
+                        out,
+                        mode,
+                        None,
+                        gutter_prior,
+                    );
+                    xy_cut(
+                        &mut right,
+                        right_rect,
+                        next_col,
+                        out,
+                        mode,
+                        None,
+                        gutter_prior,
+                    );
                     if !bottom.is_empty() {
                         let bottom_rect =
                             rect_with_y(rect, col_bottom.min(rect.y1), rect.y1);
-                        xy_cut(&mut bottom, bottom_rect, next_col, out, mode);
+                        xy_cut(&mut bottom, bottom_rect, next_col, out, mode, None, None);
                     }
                     return;
                 }
@@ -480,8 +884,8 @@ fn xy_cut(
             .max(bottom.iter().map(|l| l.bbox.y0).fold(f32::INFINITY, f32::min));
         let top_rect = rect_with_y(rect, rect.y0, cut_y);
         let bottom_rect = rect_with_y(rect, cut_y, rect.y1);
-        xy_cut(&mut top, top_rect, next_col, out, mode);
-        xy_cut(&mut bottom, bottom_rect, next_col, out, mode);
+        xy_cut(&mut top, top_rect, next_col, out, mode, None, gutter_prior);
+        xy_cut(&mut bottom, bottom_rect, next_col, out, mode, None, gutter_prior);
         return;
     }
 
@@ -530,8 +934,24 @@ fn rect_with_y(rect: NormRect, y0: f32, y1: f32) -> NormRect {
 /// full-width/centered title crossing the gutter to be treated as a spanner
 /// band instead of hiding the two-column structure underneath it.
 fn find_vertical_gutter(lines: &[PhysicalLine], rect: NormRect) -> Option<f32> {
-    let lo = rect.x0.max(GUTTER_CENTER_MIN);
-    let hi = rect.x1.min(GUTTER_CENTER_MAX);
+    find_vertical_gutter_with_prior(lines, rect, None)
+}
+
+fn find_vertical_gutter_with_prior(
+    lines: &[PhysicalLine],
+    rect: NormRect,
+    gutter_prior: Option<f32>,
+) -> Option<f32> {
+    let mut lo = rect.x0.max(GUTTER_CENTER_MIN);
+    let mut hi = rect.x1.min(GUTTER_CENTER_MAX);
+    if let Some(prior) = gutter_prior {
+        // Verify/split only within ±0.02 of the whole-book gutter prior.
+        lo = lo.max(prior - 0.02);
+        hi = hi.min(prior + 0.02);
+        if hi - lo < 0.005 {
+            return None;
+        }
+    }
     if hi - lo < MIN_GUTTER_WIDTH || lines.is_empty() {
         return None;
     }
@@ -692,6 +1112,7 @@ mod tests {
             width_pt: 600.0,
             height_pt: 800.0,
             elements: spans.into_iter().map(RawElement::TextSpan).collect(),
+            ..Default::default()
         }
     }
 
@@ -802,4 +1223,96 @@ mod tests {
         assert!(sorted.iter().all(|l| l.column_id == sorted[0].column_id));
     }
 
+    #[test]
+    fn vertical_rule_hard_splits_two_columns() {
+        let mut spans = Vec::new();
+        for i in 0..3 {
+            let y = 0.2 + i as f32 * 0.08;
+            // Deliberately include a full-width line crossing the rule.
+            spans.push(sp(&format!("L{i}"), 0.08, y, 0.45, y + 0.03));
+            spans.push(sp(&format!("R{i}"), 0.55, y, 0.92, y + 0.03));
+        }
+        let mut page = page_with(spans);
+        page.rule_lines.push(RuleLine {
+            bbox: NormRect::new(0.498, 0.1, 0.502, 0.9),
+            orientation: LineOrientation::Vertical,
+        });
+        let lines = sort_page(&page, LayoutMode::Auto);
+        let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts[..3], ["L0", "L1", "L2"], "{texts:?}");
+        assert_eq!(texts[3..], ["R0", "R1", "R2"], "{texts:?}");
+    }
+
+    #[test]
+    fn narrow_side_column_is_marked_as_margin_note() {
+        let mut spans = Vec::new();
+        for i in 0..4 {
+            let y = 0.15 + i as f32 * 0.08;
+            spans.push(sp(&format!("Main body line {i}"), 0.05, y, 0.72, y + 0.03));
+            spans.push(sp(&format!("Side {i}"), 0.78, y, 0.95, y + 0.03));
+        }
+        let page = page_with(spans);
+        let lines = sort_page(&page, LayoutMode::Auto);
+        let main: Vec<_> = lines.iter().filter(|l| !l.is_margin_note).collect();
+        let notes: Vec<_> = lines.iter().filter(|l| l.is_margin_note).collect();
+        assert_eq!(main.len(), 4, "{lines:?}");
+        assert_eq!(notes.len(), 4, "{lines:?}");
+        assert!(notes.iter().all(|l| l.text.starts_with("Side")));
+    }
+
+    #[test]
+    fn drop_cap_merges_into_body_line_and_keeps_body_font_size() {
+        let mut cap = sp("T", 0.10, 0.18, 0.17, 0.32);
+        cap.font_size = 30.0;
+        let spans = vec![
+            cap,
+            sp("he quick brown fox jumps over the lazy", 0.19, 0.19, 0.80, 0.22),
+            sp("dog and keeps running through the field", 0.19, 0.25, 0.82, 0.28),
+            sp("until the chapter ends here.", 0.19, 0.31, 0.60, 0.34),
+        ];
+        let page = page_with(spans);
+        let lines = sort_page(&page, LayoutMode::Auto);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[0].text.starts_with("The quick"), "{lines:?}");
+        assert!(lines[0].font_size < 12.0 * 1.25, "{lines:?}");
+    }
+
+    #[test]
+    fn horizontal_rules_isolate_header_and_footnote_band() {
+        let mut header = sp("Running Header", 0.3, 0.03, 0.7, 0.06);
+        header.font_size = 9.0;
+        let mut fn1 = sp("1. Footnote text here.", 0.1, 0.82, 0.6, 0.85);
+        fn1.font_size = 8.0;
+        let spans = vec![
+            header,
+            sp(
+                "This is a much longer body paragraph line that dominates the page.",
+                0.1,
+                0.20,
+                0.9,
+                0.23,
+            ),
+            fn1,
+        ];
+        let mut page = page_with(spans);
+        page.rule_lines.push(RuleLine {
+            bbox: NormRect::new(0.05, 0.09, 0.95, 0.092),
+            orientation: LineOrientation::Horizontal,
+        });
+        page.rule_lines.push(RuleLine {
+            bbox: NormRect::new(0.05, 0.78, 0.95, 0.782),
+            orientation: LineOrientation::Horizontal,
+        });
+        let lines = sort_page(&page, LayoutMode::Auto);
+        assert!(lines.iter().all(|l| !l.text.contains("Running Header")));
+        assert!(lines
+            .iter()
+            .any(|l| l.text.contains("body paragraph") && !l.is_footnote));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.text.contains("Footnote") && l.is_footnote),
+            "{lines:?}"
+        );
+    }
 }

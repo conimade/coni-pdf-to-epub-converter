@@ -483,6 +483,7 @@ fn synthetic_two_column_page(page_index: usize) -> PageIR {
         width_pt: 612.0,
         height_pt: 792.0,
         elements,
+        ..Default::default()
     }
 }
 
@@ -500,7 +501,7 @@ fn performance_300_page_vector_layout_reconstruction_within_budget() {
         .blocks
         .iter()
         .filter_map(|b| match b {
-            SemanticBlock::Paragraph { text } => Some(text.clone()),
+            SemanticBlock::Paragraph { text, .. } => Some(text.clone()),
             _ => None,
         })
         .collect();
@@ -513,6 +514,153 @@ fn performance_300_page_vector_layout_reconstruction_within_budget() {
         "300-page layout reconstruction took {:.3}s (budget 1.5s)",
         elapsed.as_secs_f64()
     );
+}
+
+// ---------------------------------------------------------------- 6. V1.2
+
+#[test]
+fn golden_v12_table_callout_and_footnotes_are_semantically_reconstructed() {
+    let span = |text: &str, (x0, y0, x1, y1): (f32, f32, f32, f32), size: f32| {
+        RawElement::TextSpan(TextSpan {
+            text: text.into(),
+            bbox: NormRect::new(x0, y0, x1, y1),
+            font_size: size,
+            is_bold: false,
+            is_monospace: false,
+            font_name: "Times".into(),
+            source: ExtractSource::Vector,
+        })
+    };
+    let mut elements = vec![
+        span(
+            "This opening body paragraph provides enough regular prose characters for typography profiling across the document.",
+            (0.1, 0.08, 0.9, 0.095),
+            12.0,
+        ),
+        span(
+            "Another long body paragraph line continues with regular prose serving as the dominant body font on the page.",
+            (0.1, 0.11, 0.9, 0.125),
+            12.0,
+        ),
+        // Wired table grid (2 columns x 2 rows with header row).
+        span("Name", (0.12, 0.205, 0.2, 0.219), 10.0),
+        span("Value", (0.52, 0.205, 0.6, 0.219), 10.0),
+        span("Alpha", (0.12, 0.27, 0.2, 0.284), 10.0),
+        span("1", (0.52, 0.27, 0.54, 0.284), 10.0),
+        span("Beta", (0.12, 0.35, 0.2, 0.364), 10.0),
+        span("2", (0.52, 0.35, 0.54, 0.364), 10.0),
+        // Shaded callout box.
+        span("Note: keep this together", (0.15, 0.52, 0.8, 0.535), 11.0),
+        span("inside the shaded box.", (0.15, 0.55, 0.8, 0.565), 11.0),
+        // Footnote below the bottom rule.
+        span("1 First footnote text that", (0.1, 0.82, 0.7, 0.83), 8.0),
+        span("continues on the next line.", (0.12, 0.84, 0.7, 0.85), 8.0),
+    ];
+    // Body filler to keep body font size at 12pt.
+    for i in 0..4 {
+        let y = 0.66 + i as f32 * 0.03;
+        elements.push(span(
+            "More regular body prose keeps the dominant twelve point font for footnotes.",
+            (0.1, y, 0.9, y + 0.015),
+            12.0,
+        ));
+    }
+    let mut page = PageIR {
+        page_index: 0,
+        width_pt: 600.0,
+        height_pt: 800.0,
+        elements,
+        ..Default::default()
+    };
+    use layout_ir::{FillBox, LineOrientation, RuleLine};
+    for y in [0.20, 0.24, 0.32, 0.40] {
+        page.rule_lines.push(RuleLine {
+            bbox: NormRect::new(0.1, y, 0.9, y + 0.003),
+            orientation: LineOrientation::Horizontal,
+        });
+    }
+    for x in [0.10, 0.50, 0.90] {
+        page.rule_lines.push(RuleLine {
+            bbox: NormRect::new(x, 0.20, x + 0.003, 0.40),
+            orientation: LineOrientation::Vertical,
+        });
+    }
+    page.rule_lines.push(RuleLine {
+        bbox: NormRect::new(0.1, 0.78, 0.9, 0.782),
+        orientation: LineOrientation::Horizontal,
+    });
+    page.fill_boxes.push(FillBox {
+        bbox: NormRect::new(0.10, 0.48, 0.90, 0.62),
+        has_border: true,
+        is_shaded: true,
+    });
+    let ast = reconstruct_pages(&[page], LayoutMode::Auto).ast;
+    let table = ast
+        .blocks
+        .iter()
+        .find_map(|b| match b {
+            SemanticBlock::Table { headers, rows } => Some((headers.clone(), rows.clone())),
+            _ => None,
+        })
+        .expect("table block");
+    assert_eq!(table.0, vec!["Name", "Value"]);
+    assert_eq!(table.1, vec![vec!["Alpha", "1"], vec!["Beta", "2"]]);
+    assert!(ast.blocks.iter().any(|b| matches!(
+        b,
+        SemanticBlock::Callout { paragraphs, .. }
+            if paragraphs.join(" ").contains("keep this together")
+    )));
+    let notes = ast
+        .blocks
+        .iter()
+        .find_map(|b| match b {
+            SemanticBlock::FootnoteSection { notes } => Some(notes.clone()),
+            _ => None,
+        })
+        .expect("footnote section");
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0].id, "fn-ch1-1");
+    assert!(notes[0].text.contains("continues on the next line"), "{notes:?}");
+}
+
+#[test]
+fn golden_v12_debug_pages_and_code_line_numbers_end_to_end() {
+    let page = format!(
+        "BT\n/F1 12 Tf\n{}\n/F2 10 Tf\n{}\n{}\n{}\n{}\nET\n",
+        text(72.0, 700.0, "The following program prints a value."),
+        text(72.0, 670.0, "1 fn main() {"),
+        text(72.0, 656.0, "2     let x = 1;"),
+        text(72.0, 642.0, "3     println!(\"ok\");"),
+        text(72.0, 628.0, "4 }"),
+    );
+    let dir = temp_dir("v12-debug");
+    let pdf = dir.join("sample.pdf");
+    std::fs::write(&pdf, build_pdf(&[page])).unwrap();
+    let out_dir = dir.join("out");
+    let debug_dir = dir.join("debug");
+    let mut config = ConversionConfig::default();
+    config.output_dir = Some(out_dir.to_string_lossy().into_owned());
+    config.dump_debug_pages = Some(debug_dir.to_string_lossy().into_owned());
+    let (tx, _rx) = crossbeam_channel::unbounded::<PipelineEvent>();
+    let mut pipeline = ConversionPipeline::new(config, tx, CancellationToken::new());
+    let outcome = pipeline.run_task("golden-v12", &pdf).unwrap();
+    assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+    let out = read_epub_chapters(&outcome.output_path);
+    let html = &out.chapters[0];
+    assert!(html.contains("<pre><code>"), "{html}");
+    assert!(html.contains("fn main() {"), "{html}");
+    assert!(html.contains("let x = 1;"), "{html}");
+    assert!(
+        !html.contains("1 fn main") && !html.contains("4 }"),
+        "line numbers leaked: {html}"
+    );
+    let debug_png = debug_dir.join("page_0001_debug.png");
+    let bytes = std::fs::read(&debug_png).expect("debug PNG missing");
+    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+    let decoded = image::load_from_memory(&bytes).unwrap();
+    assert_eq!(decoded.width(), 800);
+    assert!(decoded.height() > 200);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

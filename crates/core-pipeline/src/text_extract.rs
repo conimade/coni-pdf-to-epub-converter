@@ -14,7 +14,8 @@ use crate::error::{PipelineError, Result};
 use crate::image_encode::compress_image_for_epub;
 use crate::model::{Chapter, ContentBlock, ImageAsset};
 use layout_ir::{
-    ExtractSource, ImageRegion, NormRect, PageIR, RawElement, TextSpan,
+    ExtractSource, FillBox, ImageRegion, LineOrientation, NormRect, PageIR, RawElement, RuleLine,
+    TextSpan,
 };
 
 /// A single character with its top-down bounding box in PDF points.
@@ -88,6 +89,9 @@ pub struct TextLine {
     pub is_monospace: bool,
     #[serde(default)]
     pub font_name: String,
+    /// Set when a horizontal gap >= 1.8 × font size was collapsed to one space.
+    #[serde(default)]
+    pub has_wide_gap: bool,
 }
 
 impl TextLine {
@@ -204,16 +208,129 @@ pub fn detect_header_footer_templates(pages: &[&TextPage], max_sample: usize) ->
     }
 }
 
-/// Group characters into same-baseline rows by Y center with tolerance
-/// `0.3 * font_size` (deterministic, sorted by center Y then X).
+/// Normalized soft hyphen marker for line-end hyphenation glyphs.
+pub const SOFT_HYPHEN: char = '\u{00AD}';
+
+/// Whether a char is a real word-space glyph (C0 control codes such as
+/// U+000B..U+000F are TeX ligature codes, not whitespace).
+fn is_space_char(c: char) -> bool {
+    c == ' ' || c == '\t' || c == '\u{00A0}' || (c.is_whitespace() && !c.is_control())
+}
+
+/// Cleaner for malformed PDF glyphs: line-end control hyphens, TeX/Type1
+/// shifted ligature control codes, Unicode ligatures and private-use glyphs.
+pub struct GlyphSanitizer;
+
+impl GlyphSanitizer {
+    /// Sanitize one non-whitespace glyph. `prev` / `next` are the immediately
+    /// adjacent raw characters in the line and `at_line_end` marks the final
+    /// visible glyph. Returns `None` when the glyph should be dropped.
+    pub fn sanitize_char(
+        c: char,
+        prev: Option<char>,
+        next: Option<char>,
+        at_line_end: bool,
+    ) -> Option<String> {
+        // Line-end hyphen controls normalize to a soft hyphen so paragraph
+        // stitching can rejoin the split word later.
+        if matches!(c, '\u{0002}' | '\u{001F}' | '\u{00AD}') {
+            return Some(SOFT_HYPHEN.to_string());
+        }
+        // TeX/Type1 shifted ligature control codes: only restore when sandwiched
+        // between ASCII letters to avoid touching unrelated control codes.
+        let ligature = match c {
+            '\u{000B}' => Some("ff"),
+            '\u{000C}' => Some("fi"),
+            '\u{000D}' => Some("fl"),
+            '\u{000E}' => Some("ffi"),
+            '\u{000F}' => Some("ffl"),
+            _ => None,
+        };
+        if let Some(rep) = ligature {
+            let surrounded = prev.map(|p| p.is_ascii_alphabetic()).unwrap_or(false)
+                && next.map(|n| n.is_ascii_alphabetic()).unwrap_or(false);
+            return if surrounded {
+                Some(rep.to_string())
+            } else {
+                None
+            };
+        }
+        // Standard Unicode ligature presentation forms.
+        let unicode_ligature = match c {
+            '\u{FB00}' => Some("ff"),
+            '\u{FB01}' => Some("fi"),
+            '\u{FB02}' => Some("fl"),
+            '\u{FB03}' => Some("ffi"),
+            '\u{FB04}' => Some("ffl"),
+            '\u{FB05}' => Some("ft"),
+            '\u{FB06}' => Some("st"),
+            // Common private-use ligature slots emitted by embedded TeX /
+            // Type1 subset fonts.
+            '\u{E000}' => Some("ff"),
+            '\u{E001}' => Some("fi"),
+            '\u{E002}' => Some("fl"),
+            '\u{E003}' => Some("ffi"),
+            '\u{E004}' => Some("ffl"),
+            '\u{E005}' => Some("ft"),
+            _ => None,
+        };
+        if let Some(rep) = unicode_ligature {
+            let _ = at_line_end;
+            return Some(rep.to_string());
+        }
+        // Drop remaining invisible controls and zero-width spaces / PUA noise.
+        if c == '\u{200B}' || (c.is_control() && c != '\n' && c != '\t') || is_private_use(c) {
+            return None;
+        }
+        Some(c.to_string())
+    }
+
+    /// Sanitize a multi-line text string (used by tests and text-only paths).
+    pub fn sanitize_text(input: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        for (line_idx, line) in input.split('\n').enumerate() {
+            if line_idx > 0 {
+                out.push('\n');
+            }
+            let chars: Vec<char> = line.chars().collect();
+            let last_visible = chars
+                .iter()
+                .rposition(|c| !is_space_char(*c));
+            for (i, &c) in chars.iter().enumerate() {
+                if c == '\t' {
+                    out.push('\t');
+                    continue;
+                }
+                if is_space_char(c) {
+                    out.push(c);
+                    continue;
+                }
+                let prev = i.checked_sub(1).and_then(|j| chars.get(j)).copied();
+                let next = chars.get(i + 1).copied();
+                let at_line_end = Some(i) == last_visible;
+                if let Some(rep) = Self::sanitize_char(c, prev, next, at_line_end) {
+                    out.push_str(&rep);
+                }
+            }
+        }
+        out
+    }
+}
+
+fn is_private_use(c: char) -> bool {
+    matches!(c as u32, 0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD)
+}
+
+/// Group characters into same-baseline rows by visual Y center with tolerance
+/// `0.45 * min(char_height_a, char_height_b)` (sorted deterministically).
 fn cluster_char_groups(chars: &[TextChar]) -> Vec<Vec<&TextChar>> {
     let mut filtered: Vec<&TextChar> = chars
         .iter()
         .filter(|c| !matches!(c.text, '\n' | '\r' | '\u{0000}'))
         .collect();
-    // Ignore whitespace-only chars with degenerate bounds for clustering,
-    // but keep spaces with valid width if present.
-    filtered.retain(|c| !c.text.is_whitespace() || c.width() > 0.0);
+    // Keep spaces with valid width so explicit word spaces survive; a
+    // degenerate zero-width space is recovered from character gaps later.
+    filtered.retain(|c| !is_space_char(c.text) || c.width() > 0.0);
 
     // Sort by vertical center first for deterministic clustering.
     filtered.sort_by(|a, b| {
@@ -225,26 +342,31 @@ fn cluster_char_groups(chars: &[TextChar]) -> Vec<Vec<&TextChar>> {
 
     let mut groups: Vec<Vec<&TextChar>> = Vec::new();
     let mut group_center = 0.0f32;
-    let mut group_font = 0.0f32;
+    let mut last_height = 0.0f32;
     for ch in filtered {
-        let fs = ch.font_size.max(1.0);
+        let ch_h = ch.height().max(1e-4);
         let cy = ch.center_y();
         if let Some(last) = groups.last_mut() {
-            let tol = 0.3 * group_font.max(fs).max(1.0);
-            if (cy - group_center).abs() <= tol {
+            let tol = 0.45 * last_height.min(ch_h).max(1e-4);
+            if (cy - group_center).abs() < tol {
                 last.push(ch);
-                // running average weighted by count
                 let n = last.len() as f32;
-                group_center = group_center + (cy - group_center) / n;
-                group_font = (group_font + fs) * 0.5;
+                group_center += (cy - group_center) / n;
+                last_height = ch_h;
                 continue;
             }
         }
         groups.push(vec![ch]);
         group_center = cy;
-        group_font = fs;
+        last_height = ch_h;
     }
     groups
+}
+
+struct GlyphEntry<'a> {
+    text: String,
+    ch: &'a TextChar,
+    forced_space_before: bool,
 }
 
 fn make_text_line(mut group: Vec<&TextChar>) -> TextLine {
@@ -253,44 +375,49 @@ fn make_text_line(mut group: Vec<&TextChar>) -> TextLine {
             .partial_cmp(&b.x0)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    let mut text = String::new();
+    let mut entries: Vec<GlyphEntry> = Vec::new();
+    let mut pending_space = false;
+    let mut prev_x1 = f32::NEG_INFINITY;
     let mut max_fs = 0.0f32;
     let mut sum_fs = 0.0f32;
     let mut count = 0usize;
     let mut bold_count = 0usize;
     let mut mono_count = 0usize;
     let mut font_name = String::new();
-    let mut prev_x1 = f32::NEG_INFINITY;
-    let mut prev_char: Option<char> = None;
-    let mut last_was_space = true;
-    for ch in &group {
-        if ch.text.is_whitespace() {
+
+    for (i, ch) in group.iter().enumerate() {
+        if is_space_char(ch.text) {
             // Ligature glyphs in some PDFs produce an extra space whose bbox
             // overlaps the ligature glyph (`fi` + overlapping space). Drop
             // such phantom spaces, which would otherwise split words.
-            if ch.width() > 0.0 && ch.x0 < prev_x1 && ch.x1 <= prev_x1 + 0.5 {
+            if !entries.is_empty()
+                && ch.width() > 0.0
+                && ch.x0 < prev_x1
+                && ch.x1 <= prev_x1 + 0.5
+            {
                 continue;
             }
-            if !last_was_space {
-                text.push(' ');
-                last_was_space = true;
+            if !entries.is_empty() {
+                pending_space = true;
             }
             continue;
         }
-        // Some fonts (notably italics in embedded PDF subsets) emit word
-        // spaces with a degenerate zero-size bbox that is discarded during
-        // clustering. Recover those word boundaries from the horizontal gap.
-        if !last_was_space && prev_x1.is_finite() {
-            let threshold = (ch.font_size.max(1.0) * 0.12).max(0.5);
-            let ascii_pair = prev_char.map(|c| c.is_ascii()).unwrap_or(false) && ch.text.is_ascii();
-            if ascii_pair && ch.x0 - prev_x1 > threshold {
-                text.push(' ');
-            }
-        }
-        text.push(ch.text);
+        let at_line_end = !group[i + 1..]
+            .iter()
+            .any(|n| !is_space_char(n.text) && n.text != '\u{200B}');
+        let prev_char = i.checked_sub(1).and_then(|j| group.get(j)).map(|c| c.text);
+        let next_char = group.get(i + 1).map(|c| c.text);
+        let Some(text) = GlyphSanitizer::sanitize_char(ch.text, prev_char, next_char, at_line_end)
+        else {
+            continue;
+        };
+        entries.push(GlyphEntry {
+            text,
+            ch,
+            forced_space_before: pending_space,
+        });
+        pending_space = false;
         prev_x1 = prev_x1.max(ch.x1);
-        prev_char = Some(ch.text);
-        last_was_space = false;
         max_fs = max_fs.max(ch.font_size);
         sum_fs += ch.font_size;
         count += 1;
@@ -304,6 +431,81 @@ fn make_text_line(mut group: Vec<&TextChar>) -> TextLine {
             font_name = ch.font_name.clone();
         }
     }
+
+    let font_size = if count > 0 {
+        sum_fs / count as f32
+    } else {
+        max_fs
+    };
+    let line_fs = if font_size > 0.0 {
+        font_size
+    } else {
+        max_fs.max(1.0)
+    };
+
+    // Collect adjacent horizontal gaps (excluding heavily overlapping glyphs).
+    let mut gaps: Vec<f32> = Vec::new();
+    for pair in entries.windows(2) {
+        let fs = pair[0].ch.font_size.max(pair[1].ch.font_size).max(1.0);
+        let gap = pair[1].ch.x0 - pair[0].ch.x1;
+        if gap >= -0.1 * fs {
+            gaps.push(gap);
+        }
+    }
+    let large_threshold = line_fs * 0.15;
+    let has_large_gap = gaps.iter().any(|g| *g > large_threshold);
+    let space_thresh = if has_large_gap {
+        let small: Vec<f32> = gaps
+            .iter()
+            .copied()
+            .filter(|g| *g > 0.0 && *g <= large_threshold)
+            .collect();
+        let med = median(small);
+        (med * 1.6).clamp(0.18 * line_fs, 0.35 * line_fs)
+    } else {
+        0.18 * line_fs
+    };
+
+    let mut text = String::new();
+    let mut last_char: Option<char> = None;
+    let mut has_wide_gap = false;
+    for (idx, entry) in entries.iter().enumerate() {
+        let mut need_space = entry.forced_space_before;
+        if idx > 0 {
+            let prev = &entries[idx - 1];
+            let fs = prev.ch.font_size.max(entry.ch.font_size).max(1.0);
+            let gap = entry.ch.x0 - prev.ch.x1;
+            if gap >= 1.8 * fs {
+                has_wide_gap = true;
+            }
+            if !need_space && gap >= space_thresh {
+                need_space = true;
+            }
+            // Fallback: comma/semicolon directly followed by an uppercase
+            // ASCII letter (not a digit thousands separator) needs a space.
+            if !need_space {
+                if let Some(lc) = last_char {
+                    if matches!(lc, ',' | ';') {
+                        if let Some(fc) = entry.text.chars().next() {
+                            if fc.is_ascii_uppercase() {
+                                need_space = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if need_space && !text.is_empty() && !text.ends_with(' ') {
+            text.push(' ');
+        }
+        text.push_str(&entry.text);
+        if let Some(c) = entry.text.chars().last() {
+            if c != SOFT_HYPHEN {
+                last_char = Some(c);
+            }
+        }
+    }
+
     let x0 = group.iter().map(|c| c.x0).fold(f32::INFINITY, f32::min);
     let x1 = group
         .iter()
@@ -314,31 +516,29 @@ fn make_text_line(mut group: Vec<&TextChar>) -> TextLine {
         .iter()
         .map(|c| c.y1)
         .fold(f32::NEG_INFINITY, f32::max);
-    let font_size = if count > 0 {
-        sum_fs / count as f32
-    } else {
-        max_fs
-    };
+    let trimmed = text.trim().to_string();
+    let char_count = trimmed
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .count()
+        .max(count);
     TextLine {
-        text: text.trim().to_string(),
+        text: trimmed,
         x0,
         x1,
         y0,
         y1,
-        font_size: if font_size > 0.0 {
-            font_size
-        } else {
-            max_fs.max(1.0)
-        },
-        char_count: count,
+        font_size: line_fs,
+        char_count,
         is_bold: count > 0 && bold_count * 2 > count,
         is_monospace: count > 0 && mono_count * 2 > count,
         font_name,
+        has_wide_gap,
     }
 }
 
-/// Cluster characters into physical lines by Y center with tolerance
-/// `0.3 * font_size`, then sort characters within a line by X.
+/// Cluster characters into physical lines by visual baseline, then synthesize
+/// adaptive word spaces and sort characters within each line by X.
 pub fn cluster_lines(chars: &[TextChar]) -> Vec<TextLine> {
     let groups = cluster_char_groups(chars);
     let mut lines: Vec<TextLine> = groups
@@ -651,6 +851,53 @@ struct RawPage {
     height: f32,
     chars: Vec<TextChar>,
     images: Vec<PageImage>,
+    rule_lines: Vec<RuleLine>,
+    fill_boxes: Vec<FillBox>,
+}
+
+/// Classify a normalized path bounding box into a vector rule line.
+/// Horizontal: width >= 0.25 && height <= 0.006.
+/// Vertical: height >= 0.20 && width <= 0.006.
+pub fn classify_rule_line(bbox: NormRect) -> Option<LineOrientation> {
+    let w = bbox.width();
+    let h = bbox.height();
+    if w >= 0.25 && h <= 0.006 {
+        Some(LineOrientation::Horizontal)
+    } else if h >= 0.20 && w <= 0.006 {
+        Some(LineOrientation::Vertical)
+    } else {
+        None
+    }
+}
+
+/// Shade/border boxes must span a meaningful area (0.02..=0.85) and contain
+/// at least one text character inside their bounds.
+pub fn is_fill_box_candidate(
+    bbox: NormRect,
+    has_border: bool,
+    is_shaded: bool,
+    chars: &[TextChar],
+    page_w: f32,
+    page_h: f32,
+) -> bool {
+    if !has_border && !is_shaded {
+        return false;
+    }
+    let area = bbox.area();
+    if !(0.02..=0.85).contains(&area) {
+        return false;
+    }
+    chars.iter().any(|ch| {
+        let p = NormRect::from_abs(
+            ch.x0 + ch.width() * 0.5,
+            ch.y0 + ch.height() * 0.5,
+            ch.x0 + ch.width() * 0.5,
+            ch.y0 + ch.height() * 0.5,
+            page_w,
+            page_h,
+        );
+        p.x0 >= bbox.x0 && p.x0 <= bbox.x1 && p.y0 >= bbox.y0 && p.y0 <= bbox.y1
+    })
 }
 
 fn extract_raw_page(
@@ -670,16 +917,9 @@ fn extract_raw_page(
             if c == '\r' || c == '\n' || c == '\u{0000}' {
                 continue;
             }
-            // Some PDF fonts map a custom glyph (typically a line-end hyphen)
-            // to a C0 control character. Normalize the common U+0002 case and
-            // drop any other control characters so they never leak into text.
-            let c = if c == '\u{0002}' {
-                '-'
-            } else if c.is_control() {
-                continue;
-            } else {
-                c
-            };
+            // Keep raw control/ligature glyphs here; `GlyphSanitizer` maps
+            // line-end hyphen controls, TeX ligatures and PUA glyphs during
+            // line construction where neighbor context is available.
             let rect = match ch.loose_bounds() {
                 Ok(r) => r,
                 Err(_) => continue,
@@ -706,6 +946,8 @@ fn extract_raw_page(
     }
 
     let mut images = Vec::new();
+    let mut raw_rule_lines: Vec<(NormRect, LineOrientation)> = Vec::new();
+    let mut raw_fill_candidates: Vec<(NormRect, bool, bool)> = Vec::new();
     let page_area = (page_w * page_h).max(1.0);
     let objects = page.objects();
     let object_count = objects.len();
@@ -713,6 +955,39 @@ fn extract_raw_page(
         let Ok(obj) = objects.get(oi) else {
             continue;
         };
+        if let Some(path) = obj.as_path_object() {
+            if let Ok(bounds) = obj.bounds() {
+                let left = bounds.left().value;
+                let right = bounds.right().value;
+                let top_pdf = bounds.top().value;
+                let bottom_pdf = bounds.bottom().value;
+                let bbox = NormRect::from_abs(
+                    left,
+                    page_h - top_pdf,
+                    right,
+                    page_h - bottom_pdf,
+                    page_w,
+                    page_h,
+                );
+                if let Some(orientation) = classify_rule_line(bbox) {
+                    raw_rule_lines.push((bbox, orientation));
+                }
+                let has_border = path.is_stroked().unwrap_or(false);
+                let filled = !matches!(
+                    path.fill_mode(),
+                    Ok(PdfPathFillMode::None) | Err(_)
+                );
+                let fill_color = obj.fill_color().ok();
+                let is_shaded = filled
+                    && fill_color
+                        .map(|c| {
+                            let lum = (c.red() as u32 + c.green() as u32 + c.blue() as u32) / 3;
+                            lum > 120 && c.alpha() > 0
+                        })
+                        .unwrap_or(false);
+                raw_fill_candidates.push((bbox, has_border, is_shaded));
+            }
+        }
         let Some(img) = obj.as_image_object() else {
             continue;
         };
@@ -754,11 +1029,29 @@ fn extract_raw_page(
         });
     }
 
+    let rule_lines: Vec<RuleLine> = raw_rule_lines
+        .into_iter()
+        .map(|(bbox, orientation)| RuleLine { bbox, orientation })
+        .collect();
+    let fill_boxes: Vec<FillBox> = raw_fill_candidates
+        .into_iter()
+        .filter(|(bbox, border, shaded)| {
+            is_fill_box_candidate(*bbox, *border, *shaded, &chars, page_w, page_h)
+        })
+        .map(|(bbox, has_border, is_shaded)| FillBox {
+            bbox,
+            has_border,
+            is_shaded,
+        })
+        .collect();
+
     Ok(RawPage {
         width: page_w,
         height: page_h,
         chars,
         images,
+        rule_lines,
+        fill_boxes,
     })
 }
 
@@ -831,6 +1124,8 @@ pub fn extract_layout_page(
             width_pt: raw.width,
             height_pt: raw.height,
             elements,
+            rule_lines: raw.rule_lines,
+            fill_boxes: raw.fill_boxes,
         },
         images: raw.images,
     })
@@ -1301,5 +1596,177 @@ mod tests {
         let assets = collect_assets(&[page]);
         assert_eq!(assets.len(), 1);
         assert_eq!(assets[0].data, vec![1, 2, 3]);
+    }
+
+    fn glyph_run(text: &str, x: f32, y: f32, fs: f32, word_gap: f32) -> Vec<TextChar> {
+        let mut out = Vec::new();
+        let mut cx = x;
+        for word in text.split(' ') {
+            for c in word.chars() {
+                let w = fs * 0.5;
+                out.push(TextChar {
+                    text: c,
+                    x0: cx,
+                    y0: y,
+                    x1: cx + w,
+                    y1: y + fs,
+                    font_size: fs,
+                    is_bold: false,
+                    is_monospace: false,
+                    font_name: String::new(),
+                });
+                cx += w;
+            }
+            cx += word_gap;
+        }
+        out
+    }
+
+    #[test]
+    fn adaptive_spacing_restores_missing_word_spaces_and_collapses_wide_gaps() {
+        // No space glyphs at all; word boundaries are encoded only by gaps.
+        let mut chars = glyph_run("Conrad,Associate Professor of Computer Science", 50.0, 100.0, 10.0, 2.6);
+        // Simulate a justified line with one very wide gap (> 1.8 * font size).
+        let mut second = glyph_run("Wide Gap", 50.0, 130.0, 10.0, 22.0);
+        chars.append(&mut second);
+        let lines = cluster_lines(&chars);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(
+            lines[0].text,
+            "Conrad, Associate Professor of Computer Science"
+        );
+        assert!(!lines[0].text.contains("  "));
+        assert!(!lines[0].has_wide_gap);
+        assert_eq!(lines[1].text, "Wide Gap");
+        assert!(lines[1].has_wide_gap);
+        assert!(!lines[1].text.contains("  "));
+    }
+
+    #[test]
+    fn glyph_sanitizer_restores_line_end_hyphen_controls_and_ligatures() {
+        // U+0002 / U+001F at line end become soft hyphens.
+        assert_eq!(
+            GlyphSanitizer::sanitize_text("hyphen\u{0002}"),
+            format!("hyphen{SOFT_HYPHEN}")
+        );
+        assert_eq!(
+            GlyphSanitizer::sanitize_text("hyphen\u{001F}"),
+            format!("hyphen{SOFT_HYPHEN}")
+        );
+        // TeX/Type1 shifted ligature codes sandwiched between ASCII letters.
+        assert_eq!(
+            GlyphSanitizer::sanitize_text("o\u{000B}ice"),
+            "office"
+        );
+        assert_eq!(GlyphSanitizer::sanitize_text("de\u{000C}ne"), "define");
+        assert_eq!(GlyphSanitizer::sanitize_text("con\u{000D}ict"), "conflict");
+        assert_eq!(GlyphSanitizer::sanitize_text("di\u{000E}cult"), "difficult");
+        assert_eq!(GlyphSanitizer::sanitize_text("ba\u{000F}e"), "baffle");
+        // Control code not surrounded by ASCII letters is dropped.
+        assert_eq!(GlyphSanitizer::sanitize_text("a \u{000C} 1"), "a  1");
+        // Unicode and private-use ligatures.
+        assert_eq!(GlyphSanitizer::sanitize_text("e\u{FB03}cient"), "efficient");
+        assert_eq!(GlyphSanitizer::sanitize_text("o\u{E000}ice"), "office");
+        // Remaining invisible controls and zero-width spaces are removed.
+        assert_eq!(
+            GlyphSanitizer::sanitize_text("a\u{0001}b\u{200B}c\u{0007}d"),
+            "abcd"
+        );
+
+        // End-to-end through char clustering: line-end U+0002 becomes a soft
+        // hyphen and the sanitized text is clean.
+        let chars = vec![
+            TextChar {
+                text: 's',
+                x0: 10.0,
+                y0: 20.0,
+                x1: 15.0,
+                y1: 30.0,
+                font_size: 10.0,
+                is_bold: false,
+                is_monospace: false,
+                font_name: String::new(),
+            },
+            TextChar {
+                text: 'a',
+                x0: 15.0,
+                y0: 20.0,
+                x1: 20.0,
+                y1: 30.0,
+                font_size: 10.0,
+                is_bold: false,
+                is_monospace: false,
+                font_name: String::new(),
+            },
+            TextChar {
+                text: '\u{0002}',
+                x0: 20.0,
+                y0: 20.0,
+                x1: 23.0,
+                y1: 30.0,
+                font_size: 10.0,
+                is_bold: false,
+                is_monospace: false,
+                font_name: String::new(),
+            },
+        ];
+        let lines = cluster_lines(&chars);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, format!("sa{SOFT_HYPHEN}"));
+        assert!(!lines[0].text.contains('\u{0002}'));
+    }
+
+    #[test]
+    fn vector_rule_lines_and_fill_boxes_are_classified() {
+        assert_eq!(
+            classify_rule_line(NormRect::new(0.1, 0.1, 0.9, 0.103)),
+            Some(LineOrientation::Horizontal)
+        );
+        assert_eq!(
+            classify_rule_line(NormRect::new(0.5, 0.2, 0.503, 0.9)),
+            Some(LineOrientation::Vertical)
+        );
+        assert_eq!(
+            classify_rule_line(NormRect::new(0.1, 0.1, 0.9, 0.5)),
+            None
+        );
+
+        let text_chars = glyph_run("Note", 100.0, 100.0, 10.0, 2.5);
+        // Inside the box -> accepted. 600x800 => 0.1..0.9 x 0.05..0.25 = 0.16 area.
+        let inside = NormRect::new(0.1, 0.05, 0.9, 0.25);
+        assert!(is_fill_box_candidate(
+            inside,
+            true,
+            true,
+            &text_chars,
+            600.0,
+            800.0
+        ));
+        let outside = NormRect::new(0.6, 0.6, 0.9, 0.8);
+        assert!(!is_fill_box_candidate(
+            outside,
+            true,
+            true,
+            &text_chars,
+            600.0,
+            800.0
+        ));
+        // Too small / no style rejected.
+        assert!(!is_fill_box_candidate(
+            NormRect::new(0.1, 0.1, 0.12, 0.12),
+            true,
+            true,
+            &text_chars,
+            600.0,
+            800.0
+        ));
+        assert!(!is_fill_box_candidate(
+            inside,
+            false,
+            false,
+            &text_chars,
+            600.0,
+            800.0
+        ));
     }
 }

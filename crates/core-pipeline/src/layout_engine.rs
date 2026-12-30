@@ -125,11 +125,13 @@ mod tests {
                 font_name: "Helvetica".into(),
                 source: ExtractSource::Vector,
             })],
+            ..Default::default()
         };
         let ast = DocumentAST {
             page_count: 1,
             blocks: vec![SemanticBlock::Paragraph {
                 text: "Hello".into(),
+                kind: layout_ir::ParagraphKind::Prose,
             }],
         };
         dump_layout_ir(&path, LayoutMode::Auto, &[page.clone()], &ast).unwrap();

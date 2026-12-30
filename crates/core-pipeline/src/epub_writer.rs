@@ -363,7 +363,45 @@ fn derive_identifier(title: &str, chapters: &[Chapter]) -> String {
         for block in &chapter.blocks {
             match block {
                 ContentBlock::Heading { text, .. } => hasher.update(text.as_bytes()),
-                ContentBlock::Paragraph { text, .. } => hasher.update(text.as_bytes()),
+                ContentBlock::Paragraph { text, .. }
+                | ContentBlock::PlainParagraph { text }
+                | ContentBlock::MarginNote { text } => hasher.update(text.as_bytes()),
+                ContentBlock::List { items, .. } => {
+                    for item in items {
+                        hasher.update(item.as_bytes());
+                    }
+                }
+                ContentBlock::Table { headers, rows } => {
+                    for h in headers {
+                        hasher.update(h.as_bytes());
+                    }
+                    for row in rows {
+                        for cell in row {
+                            hasher.update(cell.as_bytes());
+                        }
+                    }
+                }
+                ContentBlock::Callout { title, paragraphs } => {
+                    if let Some(t) = title {
+                        hasher.update(t.as_bytes());
+                    }
+                    for p in paragraphs {
+                        hasher.update(p.as_bytes());
+                    }
+                }
+                ContentBlock::TocEntry {
+                    title, page_label, ..
+                } => {
+                    hasher.update(title.as_bytes());
+                    hasher.update(page_label.as_bytes());
+                }
+                ContentBlock::FootnoteSection { notes } => {
+                    for n in notes {
+                        hasher.update(n.id.as_bytes());
+                        hasher.update(n.marker.as_bytes());
+                        hasher.update(n.text.as_bytes());
+                    }
+                }
                 ContentBlock::CodeBlock { code } => hasher.update(code.as_bytes()),
                 ContentBlock::Image { asset_id, .. } => hasher.update(asset_id.as_bytes()),
                 ContentBlock::PageImage { asset_id } => hasher.update(asset_id.as_bytes()),
@@ -447,12 +485,135 @@ fn render_chapter_xhtml(
                 let lvl = (*level).clamp(1, 6);
                 body.push_str(&format!("<h{lvl}>{}</h{lvl}>\n", escape_xml(text.trim())));
             }
-            ContentBlock::Paragraph { text, indent } => {
-                let class = if *indent { "p indent" } else { "p" };
+            ContentBlock::Paragraph { text, indent: _ } => {
                 body.push_str(&format!(
-                    "<p class=\"{class}\">{}</p>\n",
+                    "<p class=\"prose\">{}</p>\n",
                     escape_xml(text.trim())
                 ));
+            }
+            ContentBlock::PlainParagraph { text } => {
+                body.push_str(&format!(
+                    "<p class=\"plain\">{}</p>\n",
+                    escape_xml(text.trim())
+                ));
+            }
+            ContentBlock::List { ordered, items } => {
+                let tag = if *ordered { "ol" } else { "ul" };
+                body.push_str(&format!("<{tag}>\n"));
+                for item in items {
+                    body.push_str(&format!("<li>{}</li>\n", escape_xml(item.trim())));
+                }
+                body.push_str(&format!("</{tag}>\n"));
+            }
+            ContentBlock::Table { headers, rows } => {
+                body.push_str("<table>\n");
+                if !headers.is_empty() {
+                    body.push_str("<thead>\n<tr>\n");
+                    for h in headers {
+                        body.push_str(&format!("<th>{}</th>\n", escape_xml(h.trim())));
+                    }
+                    body.push_str("</tr>\n</thead>\n");
+                }
+                if !rows.is_empty() {
+                    body.push_str("<tbody>\n");
+                    for row in rows {
+                        body.push_str("<tr>\n");
+                        for cell in row {
+                            body.push_str(&format!("<td>{}</td>\n", escape_xml(cell.trim())));
+                        }
+                        body.push_str("</tr>\n");
+                    }
+                    body.push_str("</tbody>\n");
+                }
+                body.push_str("</table>\n");
+            }
+            ContentBlock::Callout { title, paragraphs } => {
+                body.push_str("<blockquote class=\"callout\">\n");
+                if let Some(t) = title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    body.push_str(&format!(
+                        "<p class=\"callout-title\"><strong>{}</strong></p>\n",
+                        escape_xml(t)
+                    ));
+                }
+                for p in paragraphs {
+                    body.push_str(&format!("<p>{}</p>\n", escape_xml(p.trim())));
+                }
+                body.push_str("</blockquote>\n");
+            }
+            ContentBlock::MarginNote { text } => {
+                body.push_str(&format!(
+                    "<aside class=\"margin-note\"><p>{}</p></aside>\n",
+                    escape_xml(text.trim())
+                ));
+            }
+            ContentBlock::TocEntry {
+                title,
+                page_label,
+                target_chapter,
+            } => {
+                let title_html = if let Some(target) = target_chapter
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let href = if target.starts_with('#') || target.contains('/') {
+                        target.to_string()
+                    } else {
+                        format!("{target}")
+                    };
+                    format!(
+                        "<a href=\"{}\">{}</a>",
+                        escape_xml(&href),
+                        escape_xml(title.trim())
+                    )
+                } else {
+                    escape_xml(title.trim())
+                };
+                body.push_str(&format!(
+                    "<p class=\"toc-entry\"><span class=\"toc-title\">{}</span><span class=\"toc-page\">{}</span></p>\n",
+                    title_html,
+                    escape_xml(page_label.trim())
+                ));
+            }
+            ContentBlock::FootnoteSection { notes } => {
+                if !notes.is_empty() {
+                    // Visible superscript reference links (EPUB 3 popup
+                    // footnote anchors) preceding the footnote list.
+                    body.push_str("<p class=\"footnote-refs\">");
+                    for note in notes {
+                        let marker = if note.marker.trim().is_empty() {
+                            "1"
+                        } else {
+                            note.marker.trim()
+                        };
+                        body.push_str(&format!(
+                            "<a epub:type=\"noteref\" href=\"#{}\" class=\"footnote-ref\">{}</a> ",
+                            escape_xml(note.id.trim()),
+                            escape_xml(marker)
+                        ));
+                    }
+                    body.push_str("</p>\n");
+                    body.push_str("<section epub:type=\"footnotes\" class=\"footnotes\">\n");
+                    for note in notes {
+                        let marker = if note.marker.trim().is_empty() {
+                            ""
+                        } else {
+                            note.marker.trim()
+                        };
+                        body.push_str(&format!(
+                            "<aside epub:type=\"footnote\" id=\"{}\"><p>{}{}{}</p></aside>\n",
+                            escape_xml(note.id.trim()),
+                            if marker.is_empty() {
+                                String::new()
+                            } else {
+                                format!("{}&nbsp;", escape_xml(marker))
+                            },
+                            escape_xml(note.text.trim()),
+                            ""
+                        ));
+                    }
+                    body.push_str("</section>\n");
+                }
             }
             ContentBlock::CodeBlock { code } => {
                 body.push_str("<pre><code>");

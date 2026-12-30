@@ -540,6 +540,7 @@ impl AppSettings {
             model_dir: self.model_dir.clone(),
             layout_mode: self.layout_mode,
             dump_layout_ir: self.dump_layout_ir.clone(),
+            dump_debug_pages: None,
         }
     }
 }

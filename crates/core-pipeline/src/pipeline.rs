@@ -868,6 +868,12 @@ impl ConversionPipeline {
                 dump_layout_ir(Path::new(trimmed), mode, &all_pages, &combined_ast)?;
             }
         }
+        if let Some(debug_dir) = self.config.dump_debug_pages.as_deref() {
+            let trimmed = debug_dir.trim();
+            if !trimmed.is_empty() {
+                crate::debug_pages::dump_debug_pages(Path::new(trimmed), mode, &all_pages)?;
+            }
+        }
 
         if chapters.is_empty() {
             warnings.push("文档中没有可提取的文本或可识别的图像".to_string());

@@ -4,6 +4,7 @@
 //! the GUI with the given PDFs queued. V1.1 adds:
 //! * `--layout-mode <auto|single|double|raw>` (default `auto`);
 //! * `--dump-layout-ir <path>` to export the intermediate `PageIR` + AST JSON;
+//! * `--dump-debug-pages <dir>` to write annotated per-page PNG overlays;
 //! * `--cli` to run conversions without opening the GUI (headless mode).
 
 use std::path::PathBuf;
@@ -19,6 +20,7 @@ pub struct CliOptions {
     pub pdf_paths: Vec<PathBuf>,
     pub layout_mode: LayoutMode,
     pub dump_layout_ir: Option<String>,
+    pub dump_debug_pages: Option<String>,
     pub smoke_test: bool,
     /// Run headless conversion instead of opening the GUI window.
     pub headless: bool,
@@ -30,6 +32,7 @@ impl Default for CliOptions {
             pdf_paths: Vec::new(),
             layout_mode: LayoutMode::Auto,
             dump_layout_ir: None,
+            dump_debug_pages: None,
             smoke_test: false,
             headless: false,
         }
@@ -76,6 +79,19 @@ where
                 return Err("--dump-layout-ir 缺少输出路径".to_string());
             }
             opts.dump_layout_ir = Some(value);
+        } else if let Some(value) = arg.strip_prefix("--dump-debug-pages=") {
+            if value.trim().is_empty() {
+                return Err("--dump-debug-pages 缺少输出目录".to_string());
+            }
+            opts.dump_debug_pages = Some(value.to_string());
+        } else if arg == "--dump-debug-pages" {
+            let value = iter
+                .next()
+                .ok_or_else(|| "--dump-debug-pages 缺少输出目录".to_string())?;
+            if value.trim().is_empty() {
+                return Err("--dump-debug-pages 缺少输出目录".to_string());
+            }
+            opts.dump_debug_pages = Some(value);
         } else if arg == "--smoke-test" {
             opts.smoke_test = true;
         } else if arg == "--cli" {
@@ -94,6 +110,7 @@ pub fn build_config(options: &CliOptions) -> ConversionConfig {
     let mut config = ConversionConfig::default();
     config.layout_mode = options.layout_mode;
     config.dump_layout_ir = options.dump_layout_ir.clone();
+    config.dump_debug_pages = options.dump_debug_pages.clone();
     config
 }
 
@@ -143,6 +160,7 @@ mod tests {
         let opts = parse(&["a.pdf", r"D:\books\b.pdf"]).unwrap();
         assert_eq!(opts.layout_mode, LayoutMode::Auto);
         assert_eq!(opts.dump_layout_ir, None);
+        assert_eq!(opts.dump_debug_pages, None);
         assert!(!opts.smoke_test);
         assert!(!opts.headless);
         assert_eq!(
@@ -187,6 +205,17 @@ mod tests {
         let eq = parse(&["--dump-layout-ir=ir.json", "--layout-mode=single"]).unwrap();
         assert_eq!(eq.dump_layout_ir.as_deref(), Some("ir.json"));
         assert_eq!(eq.layout_mode, LayoutMode::Single);
+
+        let debug = parse(&[
+            "--dump-debug-pages",
+            "out/debug",
+            "--dump-debug-pages=alt/debug",
+        ])
+        .unwrap();
+        assert_eq!(debug.dump_debug_pages.as_deref(), Some("alt/debug"));
+        let debug_sep = parse(&["--dump-debug-pages", "out/debug", "x.pdf"]).unwrap();
+        assert_eq!(debug_sep.dump_debug_pages.as_deref(), Some("out/debug"));
+        assert_eq!(debug_sep.pdf_paths, vec![PathBuf::from("x.pdf")]);
     }
 
     #[test]
@@ -196,13 +225,24 @@ mod tests {
         assert!(parse(&["--layout-mode="]).is_err());
         assert!(parse(&["--dump-layout-ir"]).is_err());
         assert!(parse(&["--dump-layout-ir="]).is_err());
+        assert!(parse(&["--dump-debug-pages"]).is_err());
+        assert!(parse(&["--dump-debug-pages="]).is_err());
     }
 
     #[test]
     fn config_carries_layout_options() {
-        let opts = parse(&["--layout-mode", "raw", "--dump-layout-ir", "d.json"]).unwrap();
+        let opts = parse(&[
+            "--layout-mode",
+            "raw",
+            "--dump-layout-ir",
+            "d.json",
+            "--dump-debug-pages",
+            "dbg",
+        ])
+        .unwrap();
         let cfg = build_config(&opts);
         assert_eq!(cfg.layout_mode, LayoutMode::Raw);
         assert_eq!(cfg.dump_layout_ir.as_deref(), Some("d.json"));
+        assert_eq!(cfg.dump_debug_pages.as_deref(), Some("dbg"));
     }
 }

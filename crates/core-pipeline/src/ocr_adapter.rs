@@ -105,6 +105,7 @@ pub fn ocr_result_to_page_ir(
         width_pt: dims.width_pt,
         height_pt: dims.height_pt,
         elements,
+        ..Default::default()
     }
 }
 
@@ -385,6 +386,7 @@ mod tests {
                 font_name: String::new(),
                 source: ExtractSource::Ocr,
             })],
+            ..Default::default()
         };
         let mut pages = vec![mk(0, 20.0), mk(1, 21.0), mk(2, 20.5), mk(3, 60.0)];
         stabilize_ocr_heights(&mut pages);

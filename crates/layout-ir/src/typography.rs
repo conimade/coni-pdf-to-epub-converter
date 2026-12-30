@@ -127,6 +127,9 @@ mod tests {
             column_id: 0,
             column_left: 0.1,
             column_right: 0.9,
+            has_wide_gap: false,
+            is_footnote: false,
+            is_margin_note: false,
         }
     }
 

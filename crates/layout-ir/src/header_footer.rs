@@ -337,6 +337,7 @@ mod tests {
                 width_pt: 595.0,
                 height_pt: 842.0,
                 elements: elems,
+                ..Default::default()
             });
         }
         pages

@@ -1,11 +1,17 @@
 //! Semantic block mapping: merged geometry blocks + images → `DocumentAST`.
 
-use crate::ir::{ImageRegion, PageIR, PhysicalLine, RawElement, SemanticBlock, TextSpan};
-use crate::paragraph::{
-    normalize_prose_text, MergedBlock, MergedKind, PageLayoutInput, ParagraphMerger,
+use crate::geom::NormRect;
+use crate::ir::{
+    FillBox, FootnoteItem, ImageRegion, LineOrientation, PageIR, PhysicalLine, RawElement,
+    RuleLine, SemanticBlock, TextSpan,
 };
+use crate::paragraph::{
+    join_paragraph_text, normalize_prose_text, MergedBlock, MergedKind, PageLayoutInput,
+    ParagraphMerger,
+};
+use crate::profiler::BookLayoutProfiler;
 use crate::typography::TypographyProfiler;
-use crate::xycut::{sort_page, LayoutMode};
+use crate::xycut::{sort_page_with_prior, LayoutMode};
 
 /// A caption bound to an illustration on a page.
 #[derive(Debug, Clone, PartialEq)]
@@ -106,6 +112,23 @@ pub fn map_to_ast(
 ) -> crate::ir::DocumentAST {
     let mut blocks: Vec<SemanticBlock> = Vec::new();
     let mut emitted_pages: Vec<usize> = Vec::new();
+    let split_level = if merged
+        .iter()
+        .any(|b| matches!(b.kind, MergedKind::Heading(1)))
+    {
+        1u8
+    } else if merged
+        .iter()
+        .any(|b| matches!(b.kind, MergedKind::Heading(2)))
+    {
+        2u8
+    } else {
+        0u8
+    };
+    let mut chapter_no = 1usize;
+    let mut seen_chapter_heading = false;
+    let mut fn_counters: std::collections::HashMap<usize, usize> =
+        std::collections::HashMap::new();
     for (pos, page) in pages.iter().enumerate() {
         let page_idx = page.page_index;
         // Merged blocks belonging to this page (they are already in reading order).
@@ -154,17 +177,70 @@ pub fn map_to_ast(
                 }
             }
             match b.kind {
-                MergedKind::Heading(level) => blocks.push(SemanticBlock::Heading {
-                    level: level.clamp(1, 3),
+                MergedKind::Heading(level) => {
+                    if split_level != 0 && level == split_level {
+                        if seen_chapter_heading {
+                            chapter_no += 1;
+                        }
+                        seen_chapter_heading = true;
+                    }
+                    blocks.push(SemanticBlock::Heading {
+                        level: level.clamp(1, 3),
+                        text: normalize_prose_text(b.text.trim()),
+                        page_idx,
+                    })
+                }
+                MergedKind::Paragraph(kind) => blocks.push(SemanticBlock::Paragraph {
                     text: normalize_prose_text(b.text.trim()),
-                    page_idx,
-                }),
-                MergedKind::Paragraph => blocks.push(SemanticBlock::Paragraph {
-                    text: normalize_prose_text(b.text.trim()),
+                    kind,
                 }),
                 MergedKind::Code => blocks.push(SemanticBlock::CodeBlock {
                     code: b.text.clone(),
+                    language: None,
                 }),
+                MergedKind::MarginNote => blocks.push(SemanticBlock::MarginNote {
+                    text: normalize_prose_text(b.text.trim()),
+                }),
+                MergedKind::TocEntry {
+                    ref title,
+                    ref page_label,
+                    ref target_chapter,
+                } => blocks.push(SemanticBlock::TocEntry {
+                    title: title.clone(),
+                    page_label: page_label.clone(),
+                    target_chapter: target_chapter.clone(),
+                }),
+                MergedKind::List {
+                    ordered,
+                    ref items,
+                } => blocks.push(SemanticBlock::List {
+                    ordered,
+                    items: items.clone(),
+                }),
+                MergedKind::Table {
+                    ref headers,
+                    ref rows,
+                } => blocks.push(SemanticBlock::Table {
+                    headers: headers.clone(),
+                    rows: rows.clone(),
+                }),
+                MergedKind::Callout { ref text } => blocks.push(SemanticBlock::Callout {
+                    title: None,
+                    paragraphs: vec![text.clone()],
+                }),
+                MergedKind::FootnoteSection { ref notes } => {
+                    let mut items = Vec::with_capacity(notes.len());
+                    for (marker, text) in notes {
+                        let counter = fn_counters.entry(chapter_no).or_insert(0usize);
+                        *counter += 1;
+                        items.push(FootnoteItem {
+                            id: format!("fn-ch{chapter_no}-{counter}"),
+                            marker: marker.clone(),
+                            text: normalize_prose_text(text.trim()),
+                        });
+                    }
+                    blocks.push(SemanticBlock::FootnoteSection { notes: items });
+                }
             }
         }
         for (idx, img) in items {
@@ -234,6 +310,604 @@ fn image_insertion_index(page_blocks: &[&MergedBlock], img: &ImageRegion) -> usi
         .unwrap_or(page_blocks.len())
 }
 
+/// A non-prose semantic block (table / callout) extracted directly from page
+/// geometry before paragraph merging.
+#[derive(Debug, Clone)]
+struct SemanticOverlay {
+    page_idx: usize,
+    top_y: f32,
+    column_id: usize,
+    column_left: f32,
+    column_right: f32,
+    font_size: f32,
+    kind: MergedKind,
+}
+
+impl SemanticOverlay {
+    fn into_merged(self) -> MergedBlock {
+        let text = match &self.kind {
+            MergedKind::Table { headers, .. } => headers.join("\t"),
+            MergedKind::Callout { text } => text.clone(),
+            _ => String::new(),
+        };
+        MergedBlock {
+            kind: self.kind,
+            text,
+            page_idx: self.page_idx,
+            indent: false,
+            font_size: self.font_size,
+            is_bold: false,
+            is_monospace: false,
+            column_id: self.column_id,
+            column_left: self.column_left,
+            column_right: self.column_right,
+            top_y: self.top_y,
+        }
+    }
+}
+
+fn norm_center_inside(bbox: &NormRect, x: f32, y: f32) -> bool {
+    x >= bbox.x0 - 0.002
+        && x <= bbox.x1 + 0.002
+        && y >= bbox.y0 - 0.002
+        && y <= bbox.y1 + 0.002
+}
+
+/// Extract FillBox callouts: text lines whose centers lie inside a bordered /
+/// shaded box are aggregated into a `Callout` block and removed from prose.
+fn detect_callouts(
+    page: &PageIR,
+    lines: &[PhysicalLine],
+) -> Vec<(FillBox, Vec<usize>, String)> {
+    let mut results = Vec::new();
+    let mut used: Vec<usize> = Vec::new();
+    for fb in &page.fill_boxes {
+        let mut matched: Vec<usize> = Vec::new();
+        for (idx, line) in lines.iter().enumerate() {
+            if used.contains(&idx) || line.text.trim().is_empty() {
+                continue;
+            }
+            if norm_center_inside(&fb.bbox, line.bbox.center_x(), line.bbox.center_y()) {
+                matched.push(idx);
+            }
+        }
+        if matched.is_empty() {
+            continue;
+        }
+        matched.sort_by(|a, b| {
+            lines[*a]
+                .bbox
+                .y0
+                .partial_cmp(&lines[*b].bbox.y0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    lines[*a]
+                        .bbox
+                        .x0
+                        .partial_cmp(&lines[*b].bbox.x0)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        });
+        let mut text = String::new();
+        for &i in &matched {
+            let t = lines[i].text.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if text.is_empty() {
+                text.push_str(t);
+            } else {
+                text = join_paragraph_text(&text, t);
+            }
+        }
+        if text.is_empty() {
+            continue;
+        }
+        used.extend(matched.iter().copied());
+        results.push((fb.clone(), matched, normalize_prose_text(text.trim())));
+    }
+    results
+}
+
+fn dedup_sorted(mut values: Vec<f32>) -> Vec<f32> {
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    values.dedup_by(|a, b| (*a - *b).abs() < 0.004);
+    values
+}
+
+/// Detect a wired grid table from horizontal + vertical vector rules.
+fn detect_wired_table(page: &PageIR, spans: &[&TextSpan]) -> Option<(NormRect, Vec<String>, Vec<Vec<String>>)> {
+    // Restrict grid rules to the vertical extent of the vertical rules so a
+    // separate footnote rule lower on the page does not become a table row.
+    let mut v_rules: Vec<&RuleLine> = page
+        .rule_lines
+        .iter()
+        .filter(|r| r.orientation == LineOrientation::Vertical)
+        .collect();
+    if v_rules.is_empty() {
+        return None;
+    }
+    // Keep the tallest/most extensive vertical-rule cluster.
+    let v_y0 = v_rules
+        .iter()
+        .map(|r| r.bbox.y0)
+        .fold(f32::INFINITY, f32::min);
+    let v_y1 = v_rules
+        .iter()
+        .map(|r| r.bbox.y1)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let pad = 0.01;
+    v_rules.retain(|r| r.bbox.y0 <= v_y1 + pad && r.bbox.y1 >= v_y0 - pad);
+    let mut h_ys: Vec<f32> = Vec::new();
+    let mut v_xs: Vec<f32> = Vec::new();
+    for rule in &page.rule_lines {
+        match rule.orientation {
+            LineOrientation::Horizontal => {
+                let y = rule.bbox.center_y();
+                if y >= v_y0 - pad && y <= v_y1 + pad {
+                    h_ys.push(y);
+                }
+            }
+            LineOrientation::Vertical => v_xs.push(rule.bbox.center_x()),
+        }
+    }
+    let h_ys = dedup_sorted(h_ys);
+    let v_xs = dedup_sorted(v_xs);
+    if h_ys.len() < 2 || v_xs.len() < 2 {
+        return None;
+    }
+    let row_count = h_ys.len() - 1;
+    let col_count = v_xs.len() - 1;
+    if row_count < 1 || col_count < 1 {
+        return None;
+    }
+    let mut grid: Vec<Vec<Vec<&TextSpan>>> = vec![vec![Vec::new(); col_count]; row_count];
+    for s in spans {
+        let cy = s.bbox.center_y();
+        let cx = s.bbox.center_x();
+        let Some(ri) = h_ys
+            .windows(2)
+            .position(|w| cy >= w[0] && cy <= w[1])
+        else {
+            continue;
+        };
+        let Some(ci) = v_xs
+            .windows(2)
+            .position(|w| cx >= w[0] && cx <= w[1])
+        else {
+            continue;
+        };
+        grid[ri][ci].push(s);
+    }
+    let mut table: Vec<Vec<String>> = Vec::with_capacity(row_count);
+    let mut non_empty = 0usize;
+    for row in &mut grid {
+        let mut out_row = Vec::with_capacity(col_count);
+        for cell in row.iter_mut() {
+            cell.sort_by(|a, b| {
+                a.bbox
+                    .x0
+                    .partial_cmp(&b.bbox.x0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let text = cell
+                .iter()
+                .map(|s| s.text.trim())
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !text.is_empty() {
+                non_empty += 1;
+            }
+            out_row.push(text);
+        }
+        table.push(out_row);
+    }
+    if non_empty < 2 || table.is_empty() || table[0].iter().all(|c| c.is_empty()) {
+        return None;
+    }
+    let bbox = NormRect::new(
+        v_xs[0],
+        h_ys[0],
+        *v_xs.last().unwrap(),
+        *h_ys.last().unwrap(),
+    );
+    let headers = table.remove(0);
+    Some((bbox, headers, table))
+}
+
+struct CellRow {
+    spans: Vec<TextSpan>,
+}
+
+/// Detect an unwired / three-line table via aligned multi-column rows.
+fn detect_aligned_table(
+    spans: &[&TextSpan],
+    region: Option<(f32, f32)>,
+    min_cols: usize,
+    min_rows: usize,
+) -> Option<(NormRect, Vec<String>, Vec<Vec<String>>)> {
+    let mut filtered: Vec<&TextSpan> = spans
+        .iter()
+        .copied()
+        .filter(|s| {
+            !s.text.trim().is_empty()
+                && region
+                    .map(|(y0, y1)| s.bbox.center_y() >= y0 - 0.002 && s.bbox.center_y() <= y1 + 0.002)
+                    .unwrap_or(true)
+        })
+        .collect();
+    if filtered.len() < min_cols * min_rows {
+        return None;
+    }
+    filtered.sort_by(|a, b| {
+        a.bbox
+            .center_y()
+            .partial_cmp(&b.bbox.center_y())
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                a.bbox
+                    .x0
+                    .partial_cmp(&b.bbox.x0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+    // Cluster spans into rows by vertical center.
+    let mut rows: Vec<CellRow> = Vec::new();
+    for s in filtered {
+        let cy = s.bbox.center_y();
+        if let Some(last) = rows.last_mut() {
+            let last_cy = last
+                .spans
+                .iter()
+                .map(|x| x.bbox.center_y())
+                .sum::<f32>()
+                / last.spans.len() as f32;
+            let tol = last
+                .spans
+                .iter()
+                .map(|x| x.bbox.height())
+                .fold(s.bbox.height(), f32::min)
+                .max(0.002)
+                * 0.5;
+            if (cy - last_cy).abs() <= tol {
+                last.spans.push(s.clone());
+                continue;
+            }
+        }
+        rows.push(CellRow {
+            spans: vec![s.clone()],
+        });
+    }
+    for row in &mut rows {
+        row.spans.sort_by(|a, b| {
+            a.bbox
+                .x0
+                .partial_cmp(&b.bbox.x0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    }
+    // Qualifying rows: enough cells, every adjacent pair separated by a wide gap.
+    let qualified: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| {
+            if row.spans.len() < min_cols {
+                return false;
+            }
+            row.spans.windows(2).all(|w| {
+                let gap = w[1].bbox.x0 - w[0].bbox.x1;
+                let fh = w[0]
+                    .bbox
+                    .height()
+                    .min(w[1].bbox.height())
+                    .max(0.002);
+                gap >= 1.8 * fh
+            })
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if qualified.len() < min_rows {
+        return None;
+    }
+    // Find a consecutive run of rectangular rows with aligned column x0s.
+    let mut best: Option<(Vec<usize>, usize)> = None; // (row indices, col count)
+    let mut start = 0usize;
+    while start < qualified.len() {
+        let cols = rows[qualified[start]].spans.len();
+        let mut end = start + 1;
+        while end < qualified.len()
+            && qualified[end] == qualified[end - 1] + 1
+            && rows[qualified[end]].spans.len() == cols
+        {
+            end += 1;
+        }
+        let run = &qualified[start..end];
+        if run.len() >= min_rows {
+            let aligned = (0..cols).all(|c| {
+                let xs: Vec<f32> = run.iter().map(|&ri| rows[ri].spans[c].bbox.x0).collect();
+                let min = xs.iter().cloned().fold(f32::INFINITY, f32::min);
+                let max = xs.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                max - min < 0.01
+            });
+            if aligned && best.as_ref().map(|(r, _)| run.len() > r.len()).unwrap_or(true) {
+                best = Some((run.to_vec(), cols));
+            }
+        }
+        start = end;
+    }
+    let (run, cols) = best?;
+    let mut table: Vec<Vec<String>> = Vec::with_capacity(run.len());
+    let mut bbox = NormRect::new(1.0, 1.0, 0.0, 0.0);
+    for &ri in &run {
+        let mut out_row = Vec::with_capacity(cols);
+        for s in &rows[ri].spans {
+            bbox = NormRect::new(
+                bbox.x0.min(s.bbox.x0),
+                bbox.y0.min(s.bbox.y0),
+                bbox.x1.max(s.bbox.x1),
+                bbox.y1.max(s.bbox.y1),
+            );
+            out_row.push(s.text.trim().to_string());
+        }
+        table.push(out_row);
+    }
+    if table.is_empty() {
+        return None;
+    }
+    let headers = table.remove(0);
+    Some((bbox, headers, table))
+}
+
+fn detect_tables(
+    page: &PageIR,
+    spans: &[&TextSpan],
+) -> Vec<(NormRect, Vec<String>, Vec<Vec<String>>)> {
+    let mut out = Vec::new();
+    if let Some(wired) = detect_wired_table(page, spans) {
+        out.push(wired);
+        // Remove spans consumed by the wired table before considering others.
+        let bbox = out[0].0;
+        let rest: Vec<&TextSpan> = spans
+            .iter()
+            .copied()
+            .filter(|s| !norm_center_inside(&bbox, s.bbox.center_x(), s.bbox.center_y()))
+            .collect();
+        if let Some(aligned) = detect_aligned_table(&rest, None, 3, 3) {
+            if out
+                .iter()
+                .all(|(b, _, _)| b.iou(&aligned.0) < 0.2)
+            {
+                out.push(aligned);
+            }
+        }
+        return out;
+    }
+    // Three-line table: horizontal rules without vertical dividers.
+    let h_ys = dedup_sorted(
+        page.rule_lines
+            .iter()
+            .filter(|r| r.orientation == LineOrientation::Horizontal)
+            .map(|r| r.bbox.center_y())
+            .collect(),
+    );
+    let mut taken_boxes: Vec<NormRect> = Vec::new();
+    if h_ys.len() >= 2 {
+        for window in h_ys.windows(2) {
+            if let Some(t) = detect_aligned_table(spans, Some((window[0], window[1])), 2, 2) {
+                if taken_boxes.iter().all(|b| b.iou(&t.0) < 0.2) {
+                    taken_boxes.push(t.0);
+                    out.push(t);
+                }
+            }
+        }
+        // Also try the full rule-to-rule span (three-line table: top, header
+        // separator, bottom rule with >=2 data rows).
+        if out.is_empty() {
+            if let Some(t) = detect_aligned_table(
+                spans,
+                Some((h_ys[0], *h_ys.last().unwrap())),
+                2,
+                2,
+            ) {
+                out.push(t);
+            }
+        }
+    }
+    if out.is_empty() {
+        if let Some(t) = detect_aligned_table(spans, None, 3, 3) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+/// Parse a leading footnote marker such as `1`, `1.`, `*`, `†`, `a)` and
+/// return `(marker, remaining_text)`.
+pub fn parse_footnote_marker(text: &str) -> Option<(String, String)> {
+    let t = text.trim_start();
+    if t.is_empty() {
+        return None;
+    }
+    let mut chars = t.char_indices().peekable();
+    let first = chars.peek().map(|(_, c)| *c)?;
+    let (marker, rest_start) = if first.is_ascii_digit() {
+        let mut end = 0usize;
+        for (i, c) in t.char_indices() {
+            if c.is_ascii_digit() {
+                end = i + c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if end == 0 || end > 4 {
+            return None;
+        }
+        (t[..end].to_string(), end)
+    } else if matches!(first, '*' | '†' | '‡') {
+        (first.to_string(), first.len_utf8())
+    } else if first.is_ascii_alphabetic() && t[first.len_utf8()..].starts_with(['.', ')']) {
+        (first.to_string(), first.len_utf8())
+    } else {
+        return None;
+    };
+    let rest = &t[rest_start..];
+    // Optional punctuation after numeric/alpha markers.
+    let rest = if first.is_ascii_digit() || first.is_ascii_alphabetic() {
+        rest.strip_prefix(['.', ')', '、']).unwrap_or(rest)
+    } else {
+        rest
+    };
+    // Must be followed by whitespace.
+    let mut it = rest.char_indices();
+    match it.next() {
+        Some((_, c)) if c.is_whitespace() => {}
+        _ => return None,
+    }
+    let content = rest.trim_start().to_string();
+    if content.is_empty() {
+        return None;
+    }
+    Some((marker, content))
+}
+
+fn build_footnote_items(lines: &[&PhysicalLine]) -> Vec<(String, String)> {
+    let mut sorted: Vec<&PhysicalLine> = lines.to_vec();
+    sorted.sort_by(|a, b| {
+        a.bbox
+            .y0
+            .partial_cmp(&b.bbox.y0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                a.bbox
+                    .x0
+                    .partial_cmp(&b.bbox.x0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+    let mut notes: Vec<(String, String)> = Vec::new();
+    for line in sorted {
+        let text = line.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if let Some((marker, content)) = parse_footnote_marker(text) {
+            notes.push((marker, content));
+        } else if let Some(last) = notes.last_mut() {
+            last.1 = join_paragraph_text(&last.1, text);
+        } else {
+            notes.push((String::new(), text.to_string()));
+        }
+    }
+    notes
+}
+
+/// Strip overlay regions (tables / callouts / footnotes) from physical lines
+/// and return overlays + remaining body lines.
+fn extract_page_overlays(
+    page: &PageIR,
+    lines: Vec<PhysicalLine>,
+    body_fs: f32,
+) -> (Vec<SemanticOverlay>, Vec<PhysicalLine>) {
+    let mut overlays: Vec<SemanticOverlay> = Vec::new();
+    let mut mask = vec![false; lines.len()];
+
+    // Footnotes: bottom-band / below-bottom-rule small-font lines.
+    let fn_lines: Vec<&PhysicalLine> = lines
+        .iter()
+        .filter(|l| l.is_footnote && !l.text.trim().is_empty())
+        .collect();
+    if !fn_lines.is_empty() {
+        let notes = build_footnote_items(&fn_lines);
+        if !notes.is_empty() {
+            for (i, l) in lines.iter().enumerate() {
+                if l.is_footnote && !l.text.trim().is_empty() {
+                    mask[i] = true;
+                }
+            }
+            let first = fn_lines[0];
+            overlays.push(SemanticOverlay {
+                page_idx: page.page_index,
+                top_y: first.bbox.y0,
+                column_id: first.column_id,
+                column_left: first.column_left,
+                column_right: first.column_right,
+                font_size: first.font_size,
+                kind: MergedKind::FootnoteSection { notes },
+            });
+        }
+    }
+
+    let callouts = detect_callouts(page, &lines);
+    let mut callout_boxes: Vec<NormRect> = Vec::new();
+    for (fb, matched, text) in callouts {
+        for &i in &matched {
+            mask[i] = true;
+        }
+        callout_boxes.push(fb.bbox);
+        let first = &lines[matched[0]];
+        overlays.push(SemanticOverlay {
+            page_idx: page.page_index,
+            top_y: fb.bbox.y0,
+            column_id: first.column_id,
+            column_left: first.column_left,
+            column_right: first.column_right,
+            font_size: first.font_size.max(body_fs),
+            kind: MergedKind::Callout { text },
+        });
+    }
+
+    let all_spans: Vec<&TextSpan> = page.spans().collect();
+    let spans: Vec<&TextSpan> = all_spans
+        .into_iter()
+        .filter(|s| {
+            !callout_boxes
+                .iter()
+                .any(|b| norm_center_inside(b, s.bbox.center_x(), s.bbox.center_y()))
+        })
+        .collect();
+    for (bbox, headers, rows) in detect_tables(page, &spans) {
+        let mut matched_any = false;
+        let mut template: Option<(usize, f32, f32, f32)> = None;
+        for (i, line) in lines.iter().enumerate() {
+            if mask[i] {
+                continue;
+            }
+            if norm_center_inside(&bbox, line.bbox.center_x(), line.bbox.center_y()) {
+                mask[i] = true;
+                matched_any = true;
+                if template.is_none() {
+                    template = Some((
+                        line.column_id,
+                        line.column_left,
+                        line.column_right,
+                        line.font_size,
+                    ));
+                }
+            }
+        }
+        let _ = matched_any;
+        let (column_id, column_left, column_right, font_size) =
+            template.unwrap_or((0, bbox.x0, bbox.x1, body_fs));
+        overlays.push(SemanticOverlay {
+            page_idx: page.page_index,
+            top_y: bbox.y0,
+            column_id,
+            column_left,
+            column_right,
+            font_size,
+            kind: MergedKind::Table { headers, rows },
+        });
+    }
+
+    let remaining: Vec<PhysicalLine> = lines
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, l)| if mask[i] { None } else { Some(l) })
+        .collect();
+    (overlays, remaining)
+}
+
 /// Run the complete layout reconstruction pipeline on filtered pages:
 /// header/footer filter → XY-cut order → typography profile → paragraph merge
 /// → semantic AST with image placement & caption binding.
@@ -244,12 +918,16 @@ pub fn reconstruct_pages(pages: &[PageIR], mode: LayoutMode) -> ReconciledLayout
     let filter = crate::header_footer::HeaderFooterFilter::detect(pages);
     let filtered = filter.filter_book(pages);
 
-    // Pass 1: XY-cut ordering per page + caption binding and image collection.
+    // Pass 1: whole-book layout priors (content box, gutter prior, indent).
+    let book_model = BookLayoutProfiler::analyze(&filtered);
+    let gutter_prior = book_model.gutter_prior;
+
+    // Pass 2: XY-cut ordering per page + caption binding and image collection.
     let mut sorted_lines: Vec<Vec<PhysicalLine>> = Vec::with_capacity(filtered.len());
     let mut all_lines: Vec<PhysicalLine> = Vec::new();
     // First collect sorted lines without caption handling.
     for page in &filtered {
-        let lines = sort_page(page, mode);
+        let lines = sort_page_with_prior(page, mode, gutter_prior);
         sorted_lines.push(lines);
     }
     all_lines.extend(sorted_lines.iter().flatten().cloned());
@@ -260,6 +938,7 @@ pub fn reconstruct_pages(pages: &[PageIR], mode: LayoutMode) -> ReconciledLayout
     let mut page_images: Vec<Vec<(ImageRegion, Option<String>)>> =
         Vec::with_capacity(filtered.len());
     let mut captions_all: Vec<BoundCaption> = Vec::new();
+    let mut semantic_overlays: Vec<SemanticOverlay> = Vec::new();
     for (i, page) in filtered.iter().enumerate() {
         let mut lines = std::mem::take(&mut sorted_lines[i]);
         let mut images: Vec<(ImageRegion, usize)> = Vec::new();
@@ -313,15 +992,26 @@ pub fn reconstruct_pages(pages: &[PageIR], mode: LayoutMode) -> ReconciledLayout
             page_img_list.push((img, image_captions[img_idx].clone()));
         }
         page_images.push(page_img_list);
+        let (overlays, remaining_lines) =
+            extract_page_overlays(page, lines, profiler.body_font_size);
+        semantic_overlays.extend(overlays);
         inputs.push(PageLayoutInput {
             page_index: page.page_index,
             page_width_pt: page.width_pt.max(1.0),
             page_height_pt: page.height_pt.max(1.0),
-            lines,
+            lines: remaining_lines,
         });
     }
     let merger = ParagraphMerger::new(&profiler);
-    let merged = merger.merge(&inputs);
+    let mut merged = merger.merge(&inputs);
+    for overlay in semantic_overlays {
+        let block = overlay.into_merged();
+        let pos = merged
+            .iter()
+            .position(|b| b.page_idx > block.page_idx || (b.page_idx == block.page_idx && b.top_y > block.top_y))
+            .unwrap_or(merged.len());
+        merged.insert(pos, block);
+    }
     let ast = map_to_ast(&filtered, &merged, &profiler, &page_images);
     ReconciledLayout {
         ast,
@@ -407,13 +1097,14 @@ mod tests {
             width_pt: 600.0,
             height_pt: 800.0,
             elements,
+            ..Default::default()
         };
         let layout = reconstruct_pages(&[page], LayoutMode::Auto);
         let ast = layout.ast;
         assert!(matches!(ast.blocks[0], SemanticBlock::Heading { level: 1, .. }), "{:?}", ast.blocks);
         assert!(matches!(ast.blocks[1], SemanticBlock::Paragraph { .. }));
         match &ast.blocks[2] {
-            SemanticBlock::CodeBlock { code } => {
+            SemanticBlock::CodeBlock { code, .. } => {
                 let expected = "fn main() {\n    let x = 1;\n    if x > 0 {\n        println!(\"{}\", x);\n    }\n}";
                 assert_eq!(code, expected);
             }
@@ -479,6 +1170,7 @@ mod tests {
             width_pt: 600.0,
             height_pt: 800.0,
             elements,
+            ..Default::default()
         };
         let layout = reconstruct_pages(&[page], LayoutMode::Auto);
         let texts: Vec<String> = layout
@@ -486,7 +1178,7 @@ mod tests {
             .blocks
             .iter()
             .filter_map(|b| match b {
-                SemanticBlock::Paragraph { text } => Some(text.clone()),
+                SemanticBlock::Paragraph { text, .. } => Some(text.clone()),
                 _ => None,
             })
             .collect();
@@ -516,6 +1208,7 @@ mod tests {
             width_pt: 600.0,
             height_pt: 800.0,
             elements,
+            ..Default::default()
         };
         let layout = reconstruct_pages(&[page], LayoutMode::Auto);
         let ast = layout.ast;
@@ -537,7 +1230,7 @@ mod tests {
             .blocks
             .iter()
             .filter_map(|b| match b {
-                SemanticBlock::Paragraph { text } => Some(text.clone()),
+                SemanticBlock::Paragraph { text, .. } => Some(text.clone()),
                 _ => None,
             })
             .collect();
@@ -547,8 +1240,8 @@ mod tests {
         );
         // Image appears between the two paragraphs.
         let img_pos = ast.blocks.iter().position(|b| matches!(b, SemanticBlock::Image { .. })).unwrap();
-        let before_pos = ast.blocks.iter().position(|b| matches!(b, SemanticBlock::Paragraph { text } if text.starts_with("Before"))).unwrap();
-        let after_pos = ast.blocks.iter().position(|b| matches!(b, SemanticBlock::Paragraph { text } if text.starts_with("After"))).unwrap();
+        let before_pos = ast.blocks.iter().position(|b| matches!(b, SemanticBlock::Paragraph { text, .. } if text.starts_with("Before"))).unwrap();
+        let after_pos = ast.blocks.iter().position(|b| matches!(b, SemanticBlock::Paragraph { text, .. } if text.starts_with("After"))).unwrap();
         assert!(before_pos < img_pos && img_pos < after_pos, "{:?}", ast.blocks);
         assert_eq!(layout.captions.len(), 1);
     }
@@ -579,6 +1272,7 @@ mod tests {
             width_pt: 600.0,
             height_pt: 800.0,
             elements,
+            ..Default::default()
         };
         let ast = reconstruct_pages(&[page], LayoutMode::Auto).ast;
         let texts: Vec<String> = ast
@@ -586,7 +1280,7 @@ mod tests {
             .iter()
             .filter_map(|b| match b {
                 SemanticBlock::Heading { text, .. } => Some(format!("H:{text}")),
-                SemanticBlock::Paragraph { text } => Some(text.clone()),
+                SemanticBlock::Paragraph { text, .. } => Some(text.clone()),
                 _ => None,
             })
             .collect();
@@ -596,5 +1290,254 @@ mod tests {
         let idx_r0 = joined.find("Right column sentence number 0").unwrap();
         let idx_r3 = joined.find("Right column sentence number 3").unwrap();
         assert!(idx_l0 < idx_l3 && idx_l3 < idx_r0 && idx_r0 < idx_r3, "{joined}");
+    }
+
+    #[test]
+    fn wired_rule_grid_becomes_table_block() {
+        let cell = |text: &str, x0: f32, y0: f32| {
+            RawElement::TextSpan(span(
+                text,
+                (x0, y0, x0 + 0.08, y0 + 0.014),
+                10.0,
+                false,
+            ))
+        };
+        let elements = vec![
+            cell("Name", 0.12, 0.205),
+            cell("Value", 0.52, 0.205),
+            cell("Alpha", 0.12, 0.27),
+            cell("1", 0.52, 0.27),
+            cell("Beta", 0.12, 0.35),
+            cell("2", 0.52, 0.35),
+            RawElement::TextSpan(span(
+                "Paragraph after the table.",
+                (0.1, 0.60, 0.8, 0.615),
+                12.0,
+                false,
+            )),
+        ];
+        let mut page = PageIR {
+            page_index: 0,
+            width_pt: 600.0,
+            height_pt: 800.0,
+            elements,
+            ..Default::default()
+        };
+        for y in [0.20, 0.24, 0.32, 0.40] {
+            page.rule_lines.push(RuleLine {
+                bbox: NormRect::new(0.1, y, 0.9, y + 0.003),
+                orientation: LineOrientation::Horizontal,
+            });
+        }
+        for x in [0.10, 0.50, 0.90] {
+            page.rule_lines.push(RuleLine {
+                bbox: NormRect::new(x, 0.20, x + 0.003, 0.40),
+                orientation: LineOrientation::Vertical,
+            });
+        }
+        let ast = reconstruct_pages(&[page], LayoutMode::Auto).ast;
+        let table = ast
+            .blocks
+            .iter()
+            .find_map(|b| match b {
+                SemanticBlock::Table { headers, rows } => Some((headers.clone(), rows.clone())),
+                _ => None,
+            })
+            .expect("table block");
+        assert_eq!(table.0, vec!["Name", "Value"]);
+        assert_eq!(table.1.len(), 2, "{:?}", table.1);
+        assert_eq!(table.1[0], vec!["Alpha", "1"]);
+        assert_eq!(table.1[1], vec!["Beta", "2"]);
+        assert!(ast.blocks.iter().any(|b| matches!(
+            b,
+            SemanticBlock::Paragraph { text, .. } if text.contains("Paragraph after")
+        )));
+    }
+
+    #[test]
+    fn aligned_wide_gap_rows_become_unwired_table() {
+        let cell = |text: &str, x0: f32, y0: f32| {
+            RawElement::TextSpan(span(
+                text,
+                (x0, y0, x0 + 0.08, y0 + 0.014),
+                10.0,
+                false,
+            ))
+        };
+        let elements = vec![
+            RawElement::TextSpan(span(
+                "Body text before the table.",
+                (0.1, 0.10, 0.8, 0.115),
+                12.0,
+                false,
+            )),
+            cell("ColA", 0.10, 0.20),
+            cell("ColB", 0.40, 0.20),
+            cell("ColC", 0.70, 0.20),
+            cell("a1", 0.10, 0.25),
+            cell("b1", 0.40, 0.25),
+            cell("c1", 0.70, 0.25),
+            cell("a2", 0.10, 0.30),
+            cell("b2", 0.40, 0.30),
+            cell("c2", 0.70, 0.30),
+        ];
+        let page = PageIR {
+            page_index: 0,
+            width_pt: 600.0,
+            height_pt: 800.0,
+            elements,
+            ..Default::default()
+        };
+        let ast = reconstruct_pages(&[page], LayoutMode::Auto).ast;
+        let table = ast
+            .blocks
+            .iter()
+            .find_map(|b| match b {
+                SemanticBlock::Table { headers, rows } => Some((headers.clone(), rows.clone())),
+                _ => None,
+            })
+            .expect("aligned table");
+        assert_eq!(table.0, vec!["ColA", "ColB", "ColC"]);
+        assert_eq!(table.1.len(), 2, "{:?}", table.1);
+        // Table rows must not leak into prose paragraphs.
+        assert!(!ast.blocks.iter().any(|b| matches!(
+            b,
+            SemanticBlock::Paragraph { text, .. } if text.contains("ColA")
+        )));
+    }
+
+    #[test]
+    fn fill_box_text_becomes_callout_not_prose() {
+        let elements = vec![
+            RawElement::TextSpan(span(
+                "Outside paragraph before.",
+                (0.1, 0.10, 0.8, 0.115),
+                12.0,
+                false,
+            )),
+            RawElement::TextSpan(span(
+                "Note: keep this together",
+                (0.15, 0.52, 0.8, 0.535),
+                11.0,
+                false,
+            )),
+            RawElement::TextSpan(span(
+                "inside the shaded box.",
+                (0.15, 0.55, 0.8, 0.565),
+                11.0,
+                false,
+            )),
+            RawElement::TextSpan(span(
+                "Outside paragraph after.",
+                (0.1, 0.75, 0.8, 0.765),
+                12.0,
+                false,
+            )),
+        ];
+        let page = PageIR {
+            page_index: 0,
+            width_pt: 600.0,
+            height_pt: 800.0,
+            elements,
+            fill_boxes: vec![FillBox {
+                bbox: NormRect::new(0.10, 0.48, 0.90, 0.62),
+                has_border: true,
+                is_shaded: true,
+            }],
+            ..Default::default()
+        };
+        let ast = reconstruct_pages(&[page], LayoutMode::Auto).ast;
+        let callout = ast
+            .blocks
+            .iter()
+            .find_map(|b| match b {
+                SemanticBlock::Callout { paragraphs, .. } => Some(paragraphs.join(" ")),
+                _ => None,
+            })
+            .expect("callout block");
+        assert!(callout.contains("Note: keep this together"), "{callout}");
+        assert!(callout.contains("inside the shaded box"), "{callout}");
+        let prose: Vec<String> = ast
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                SemanticBlock::Paragraph { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(prose.iter().any(|t| t.contains("Outside paragraph before")));
+        assert!(prose.iter().any(|t| t.contains("Outside paragraph after")));
+        assert!(
+            !prose.iter().any(|t| t.contains("keep this together")),
+            "{prose:?}"
+        );
+    }
+
+    #[test]
+    fn bottom_rule_footnotes_become_footnote_section_with_chapter_ids() {
+        let elements = vec![
+            RawElement::TextSpan(span(
+                "Chapter One",
+                (0.1, 0.08, 0.6, 0.08 + 20.0 / 800.0),
+                20.0,
+                true,
+            )),
+            RawElement::TextSpan(span(
+                "This is a sufficiently long body paragraph line for typography profiling so that the body font size clearly dominates every footnote run on the page.",
+                (0.1, 0.20, 0.9, 0.20 + 12.0 / 800.0),
+                12.0,
+                false,
+            )),
+            RawElement::TextSpan(span(
+                "1 First footnote text that",
+                (0.1, 0.82, 0.7, 0.82 + 8.0 / 800.0),
+                8.0,
+                false,
+            )),
+            RawElement::TextSpan(span(
+                "continues on the next line.",
+                (0.12, 0.835, 0.7, 0.835 + 8.0 / 800.0),
+                8.0,
+                false,
+            )),
+            RawElement::TextSpan(span(
+                "2 Second footnote.",
+                (0.1, 0.85, 0.7, 0.85 + 8.0 / 800.0),
+                8.0,
+                false,
+            )),
+        ];
+        let mut page = PageIR {
+            page_index: 0,
+            width_pt: 600.0,
+            height_pt: 800.0,
+            elements,
+            ..Default::default()
+        };
+        page.rule_lines.push(RuleLine {
+            bbox: NormRect::new(0.1, 0.78, 0.9, 0.782),
+            orientation: LineOrientation::Horizontal,
+        });
+        let ast = reconstruct_pages(&[page], LayoutMode::Auto).ast;
+        let notes = ast
+            .blocks
+            .iter()
+            .find_map(|b| match b {
+                SemanticBlock::FootnoteSection { notes } => Some(notes.clone()),
+                _ => None,
+            })
+            .expect("footnote section");
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert_eq!(notes[0].id, "fn-ch1-1");
+        assert_eq!(notes[0].marker, "1");
+        assert!(notes[0].text.contains("First footnote text"), "{notes:?}");
+        assert!(notes[0].text.contains("continues"), "{notes:?}");
+        assert_eq!(notes[1].id, "fn-ch1-2");
+        assert_eq!(notes[1].marker, "2");
+        // Footnote text must not leak into body paragraphs.
+        assert!(!ast.blocks.iter().any(|b| matches!(
+            b,
+            SemanticBlock::Paragraph { text, .. } if text.contains("Second footnote")
+        )));
     }
 }

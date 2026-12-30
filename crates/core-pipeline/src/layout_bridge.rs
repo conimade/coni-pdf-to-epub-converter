@@ -79,14 +79,20 @@ pub fn ast_to_book_document(
                     });
                 }
             }
-            SemanticBlock::Paragraph { text } => {
+            SemanticBlock::Paragraph { text, kind } => {
                 let idx = ensure_chapter(&mut chapters);
-                chapters[idx].blocks.push(ContentBlock::Paragraph {
-                    text: text.trim().to_string(),
-                    indent: false,
-                });
+                let block = match kind {
+                    layout_ir::ParagraphKind::Plain => ContentBlock::PlainParagraph {
+                        text: text.trim().to_string(),
+                    },
+                    layout_ir::ParagraphKind::Prose => ContentBlock::Paragraph {
+                        text: text.trim().to_string(),
+                        indent: true,
+                    },
+                };
+                chapters[idx].blocks.push(block);
             }
-            SemanticBlock::CodeBlock { code } => {
+            SemanticBlock::CodeBlock { code, .. } => {
                 let idx = ensure_chapter(&mut chapters);
                 chapters[idx].blocks.push(ContentBlock::CodeBlock {
                     code: code.clone(),
@@ -97,6 +103,67 @@ pub fn ast_to_book_document(
                 chapters[idx].blocks.push(ContentBlock::Image {
                     asset_id: image_id.clone(),
                     caption: caption.clone(),
+                });
+            }
+            SemanticBlock::List { ordered, items } => {
+                if items.is_empty() {
+                    continue;
+                }
+                let idx = ensure_chapter(&mut chapters);
+                chapters[idx].blocks.push(ContentBlock::List {
+                    ordered: *ordered,
+                    items: items.iter().map(|s| s.trim().to_string()).collect(),
+                });
+            }
+            SemanticBlock::Table { headers, rows } => {
+                if headers.is_empty() && rows.is_empty() {
+                    continue;
+                }
+                let idx = ensure_chapter(&mut chapters);
+                chapters[idx].blocks.push(ContentBlock::Table {
+                    headers: headers.iter().map(|s| s.trim().to_string()).collect(),
+                    rows: rows
+                        .iter()
+                        .map(|r| r.iter().map(|s| s.trim().to_string()).collect())
+                        .collect(),
+                });
+            }
+            SemanticBlock::Callout { title, paragraphs } => {
+                let idx = ensure_chapter(&mut chapters);
+                chapters[idx].blocks.push(ContentBlock::Callout {
+                    title: title.as_ref().map(|t| t.trim().to_string()),
+                    paragraphs: paragraphs
+                        .iter()
+                        .map(|p| p.trim().to_string())
+                        .filter(|p| !p.is_empty())
+                        .collect(),
+                });
+            }
+            SemanticBlock::MarginNote { text } => {
+                let idx = ensure_chapter(&mut chapters);
+                chapters[idx].blocks.push(ContentBlock::MarginNote {
+                    text: text.trim().to_string(),
+                });
+            }
+            SemanticBlock::TocEntry {
+                title,
+                page_label,
+                target_chapter,
+            } => {
+                let idx = ensure_chapter(&mut chapters);
+                chapters[idx].blocks.push(ContentBlock::TocEntry {
+                    title: title.trim().to_string(),
+                    page_label: page_label.trim().to_string(),
+                    target_chapter: target_chapter.clone(),
+                });
+            }
+            SemanticBlock::FootnoteSection { notes } => {
+                if notes.is_empty() {
+                    continue;
+                }
+                let idx = ensure_chapter(&mut chapters);
+                chapters[idx].blocks.push(ContentBlock::FootnoteSection {
+                    notes: notes.clone(),
                 });
             }
             SemanticBlock::PageBreak => {}
@@ -153,9 +220,11 @@ mod tests {
                 },
                 SemanticBlock::Paragraph {
                     text: "第一段正文。".into(),
+                    kind: layout_ir::ParagraphKind::Prose,
                 },
                 SemanticBlock::CodeBlock {
                     code: "fn main() {\n    let x = 1;\n}".into(),
+                    language: None,
                 },
                 SemanticBlock::Image {
                     image_id: "img-p0-1".into(),
@@ -169,6 +238,7 @@ mod tests {
                 },
                 SemanticBlock::Paragraph {
                     text: "子节正文。".into(),
+                    kind: layout_ir::ParagraphKind::Prose,
                 },
                 SemanticBlock::Heading {
                     level: 1,
@@ -177,6 +247,7 @@ mod tests {
                 },
                 SemanticBlock::Paragraph {
                     text: "第二章正文。".into(),
+                    kind: layout_ir::ParagraphKind::Prose,
                 },
             ],
         }
@@ -250,6 +321,7 @@ mod tests {
                 },
                 SemanticBlock::Paragraph {
                     text: "正文一。".into(),
+                    kind: layout_ir::ParagraphKind::Prose,
                 },
                 SemanticBlock::Heading {
                     level: 2,
@@ -258,6 +330,7 @@ mod tests {
                 },
                 SemanticBlock::Paragraph {
                     text: "正文二。".into(),
+                    kind: layout_ir::ParagraphKind::Prose,
                 },
             ],
         };
@@ -273,11 +346,96 @@ mod tests {
             page_count: 1,
             blocks: vec![SemanticBlock::Paragraph {
                 text: "只有正文。".into(),
+                kind: layout_ir::ParagraphKind::Prose,
             }],
         };
         let doc = ast_to_book_document(&ast, "书名", "zh-CN", Vec::new());
         assert_eq!(doc.chapters.len(), 1);
         assert_eq!(doc.chapters[0].title, "书名");
         assert_eq!(doc.chapters[0].blocks.len(), 1);
+    }
+
+    #[test]
+    fn rich_semantic_blocks_render_to_epub3_markup_and_validate() {
+        use layout_ir::{FootnoteItem, ParagraphKind};
+        let ast = DocumentAST {
+            page_count: 1,
+            blocks: vec![
+                SemanticBlock::Heading {
+                    level: 1,
+                    text: "Rich Chapter".into(),
+                    page_idx: 0,
+                },
+                SemanticBlock::Paragraph {
+                    text: "Prose paragraph body.".into(),
+                    kind: ParagraphKind::Prose,
+                },
+                SemanticBlock::Paragraph {
+                    text: "Roster short line".into(),
+                    kind: ParagraphKind::Plain,
+                },
+                SemanticBlock::List {
+                    ordered: true,
+                    items: vec!["First".into(), "Second".into()],
+                },
+                SemanticBlock::Table {
+                    headers: vec!["Col A".into(), "Col B".into()],
+                    rows: vec![vec!["1".into(), "2".into()]],
+                },
+                SemanticBlock::Callout {
+                    title: Some("Note".into()),
+                    paragraphs: vec!["Callout body.".into()],
+                },
+                SemanticBlock::MarginNote {
+                    text: "Side remark.".into(),
+                },
+                SemanticBlock::FootnoteSection {
+                    notes: vec![FootnoteItem {
+                        id: "fn-ch1-1".into(),
+                        marker: "1".into(),
+                        text: "Footnote detail.".into(),
+                    }],
+                },
+            ],
+        };
+        let doc = ast_to_book_document(&ast, "Rich Book", "en", Vec::new());
+        let bytes = EpubWriter::new().write_to_bytes(&doc).unwrap();
+        let entries = read_epub(&bytes);
+        let ch = &entries
+            .iter()
+            .find(|(n, _)| n == "OEBPS/text/chapter-0001.xhtml")
+            .unwrap()
+            .1;
+        assert!(ch.contains("<p class=\"prose\">Prose paragraph body.</p>"), "{ch}");
+        assert!(ch.contains("<p class=\"plain\">Roster short line</p>"), "{ch}");
+        assert!(ch.contains("<ol>") && ch.contains("<li>First</li>"), "{ch}");
+        assert!(ch.contains("<table>") && ch.contains("<th>Col A</th>") && ch.contains("<td>2</td>"), "{ch}");
+        assert!(ch.contains("<blockquote class=\"callout\">"), "{ch}");
+        assert!(ch.contains("<aside class=\"margin-note\">"), "{ch}");
+        assert!(ch.contains("epub:type=\"noteref\""), "{ch}");
+        assert!(ch.contains("epub:type=\"footnote\""), "{ch}");
+        assert!(ch.contains("class=\"footnotes\""), "{ch}");
+        assert!(ch.contains("id=\"fn-ch1-1\""), "{ch}");
+        assert!(ch.contains("href=\"#fn-ch1-1\""), "{ch}");
+        // Well-formed XML structural validation.
+        let mut reader = quick_xml::Reader::from_str(ch);
+        let mut buf = Vec::new();
+        loop {
+            match reader.read_event_into(&mut buf) {
+                Ok(quick_xml::events::Event::Eof) => break,
+                Ok(_) => {}
+                Err(e) => panic!("chapter xhtml not well-formed: {e}\n{ch}"),
+            }
+            buf.clear();
+        }
+        let css = &entries
+            .iter()
+            .find(|(n, _)| n == "OEBPS/styles/style.css")
+            .unwrap()
+            .1;
+        assert!(css.contains("p.prose") && css.contains("p.plain"), "{css}");
+        assert!(css.contains("blockquote.callout") && css.contains("aside.margin-note"), "{css}");
+        assert!(css.contains(".footnote-ref") && css.contains(".footnotes"), "{css}");
+        assert!(css.contains("table") && css.contains("th, td"), "{css}");
     }
 }

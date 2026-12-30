@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-pub use layout_ir::LayoutMode;
+pub use layout_ir::{FootnoteItem, LayoutMode};
 use serde::{Deserialize, Serialize};
 
 /// Default output directory: the current user's Downloads folder.
@@ -88,6 +88,9 @@ pub struct ConversionConfig {
     /// Optional path to write the intermediate Layout IR / DocumentAST JSON.
     #[serde(default)]
     pub dump_layout_ir: Option<String>,
+    /// Optional directory to write annotated per-page PNG debug overlays.
+    #[serde(default)]
+    pub dump_debug_pages: Option<String>,
 }
 
 impl Default for ConversionConfig {
@@ -102,6 +105,7 @@ impl Default for ConversionConfig {
             model_dir: None,
             layout_mode: LayoutMode::Auto,
             dump_layout_ir: None,
+            dump_debug_pages: None,
         }
     }
 }
@@ -129,6 +133,28 @@ pub struct Chapter {
 pub enum ContentBlock {
     Heading { level: u8, text: String },
     Paragraph { text: String, indent: bool },
+    /// Short / roster / copyright line rendered as `p.plain` (left aligned,
+    /// no first-line indent).
+    PlainParagraph { text: String },
+    /// Ordered or unordered list rendered as `<ul>` / `<ol>`.
+    List { ordered: bool, items: Vec<String> },
+    /// Table rendered with `<thead>` headers and `<tbody>` rows.
+    Table { headers: Vec<String>, rows: Vec<Vec<String>> },
+    /// Callout box rendered as `<blockquote class="callout">`.
+    Callout {
+        title: Option<String>,
+        paragraphs: Vec<String>,
+    },
+    /// Margin note rendered as `<aside class="margin-note">`.
+    MarginNote { text: String },
+    /// Table-of-contents entry.
+    TocEntry {
+        title: String,
+        page_label: String,
+        target_chapter: Option<String>,
+    },
+    /// EPUB 3 popup footnote section.
+    FootnoteSection { notes: Vec<FootnoteItem> },
     /// Preformatted code block; whitespace and line breaks must be preserved.
     CodeBlock { code: String },
     Image { asset_id: String, caption: Option<String> },

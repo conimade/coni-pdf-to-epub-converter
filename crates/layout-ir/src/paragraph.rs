@@ -1,6 +1,7 @@
 //! Geometric paragraph merging, code-block capture and cross-page stitching.
 
-use crate::ir::PhysicalLine;
+use crate::english_dict::is_english_word;
+use crate::ir::{ParagraphKind, PhysicalLine};
 use crate::typography::TypographyProfiler;
 
 /// Ordered physical lines for one page, together with page geometry needed to
@@ -17,8 +18,30 @@ pub struct PageLayoutInput {
 #[derive(Debug, Clone, PartialEq)]
 pub enum MergedKind {
     Heading(u8),
-    Paragraph,
+    Paragraph(ParagraphKind),
     Code,
+    MarginNote,
+    TocEntry {
+        title: String,
+        page_label: String,
+        target_chapter: Option<String>,
+    },
+    List {
+        ordered: bool,
+        items: Vec<String>,
+    },
+    Table {
+        headers: Vec<String>,
+        rows: Vec<Vec<String>>,
+    },
+    Callout {
+        text: String,
+    },
+    FootnoteSection {
+        /// `(marker, text)` pairs; ids are assigned in chapter order during
+        /// semantic mapping.
+        notes: Vec<(String, String)>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -54,8 +77,11 @@ pub fn ends_with_strong_terminator(text: &str) -> bool {
 /// * ASCII alphanumeric boundaries get a single space;
 /// * otherwise fragments are concatenated directly (CJK text).
 pub fn join_paragraph_text(prev: &str, next: &str) -> String {
-    let prev = prev.trim_end();
-    let next = next.trim_start();
+    let had_soft_hyphen = prev.trim_end().ends_with('\u{00AD}');
+    let prev_clean = prev.trim_end().replace('\u{00AD}', "");
+    let next_clean = next.trim_start().replace('\u{00AD}', "");
+    let prev = prev_clean.as_str();
+    let next = next_clean.as_str();
     if prev.is_empty() {
         return next.to_string();
     }
@@ -66,6 +92,9 @@ pub fn join_paragraph_text(prev: &str, next: &str) -> String {
     let last = prev_chars.next().unwrap();
     let before_last = prev_chars.next();
     let first = next.chars().next().unwrap();
+    if had_soft_hyphen && last.is_ascii_alphabetic() && first.is_ascii_lowercase() {
+        return format!("{prev}{next}");
+    }
     if last == '-'
         && before_last
             .map(|c| c.is_ascii_alphabetic())
@@ -77,10 +106,49 @@ pub fn join_paragraph_text(prev: &str, next: &str) -> String {
         out.push_str(next);
         return out;
     }
+    // Hyphenless narrow-column break: `Sacr` + `amento` -> `Sacramento`.
+    if last.is_ascii_alphabetic() && first.is_ascii_lowercase() {
+        if let (Some(w1), Some(w2)) = (
+            trailing_ascii_word(prev),
+            leading_ascii_word(next),
+        ) {
+            let w1_lower = w1.to_ascii_lowercase();
+            let combined = format!("{w1}{w2}").to_ascii_lowercase();
+            if !is_english_word(&w1_lower) && is_english_word(&combined) {
+                return format!("{prev}{next}");
+            }
+        }
+    }
     if needs_space_between(last, first) {
         format!("{prev} {next}")
     } else {
         format!("{prev}{next}")
+    }
+}
+
+fn trailing_ascii_word(text: &str) -> Option<&str> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut start = chars.len();
+    while start > 0 && chars[start - 1].is_ascii_alphabetic() {
+        start -= 1;
+    }
+    if start == chars.len() {
+        return None;
+    }
+    let byte_start: usize = chars[..start].iter().map(|c| c.len_utf8()).sum();
+    Some(&text[byte_start..])
+}
+
+fn leading_ascii_word(text: &str) -> Option<&str> {
+    let end = text
+        .char_indices()
+        .find(|(_, c)| !c.is_ascii_alphabetic())
+        .map(|(i, _)| i)
+        .unwrap_or(text.len());
+    if end == 0 {
+        None
+    } else {
+        Some(&text[..end])
     }
 }
 
@@ -184,10 +252,238 @@ fn code_line_with_indent(line: &PhysicalLine, page_width_pt: f32) -> String {
     format!("{}{}", " ".repeat(spaces), line.text.trim())
 }
 
+/// Parse a leading line number followed by one space/tab.
+fn parse_code_line_number(line: &str) -> Option<(usize, u64)> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    let start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == start {
+        return None;
+    }
+    let n: u64 = line[start..i].parse().ok()?;
+    // Require a whitespace delimiter after the number.
+    if i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+        Some((i, n))
+    } else {
+        None
+    }
+}
+
+/// Strip a leading incrementing line-number column from a code block when at
+/// least 3 consecutive lines match `start + i` followed by a space/tab.
+pub fn strip_code_line_numbers(lines: &mut [String]) {
+    if lines.len() < 3 {
+        return;
+    }
+    let parsed: Vec<Option<(usize, u64)>> =
+        lines.iter().map(|l| parse_code_line_number(l)).collect();
+    let mut strip_mask = vec![false; lines.len()];
+    let mut i = 0usize;
+    while i < lines.len() {
+        let Some((_, start_num)) = parsed[i] else {
+            i += 1;
+            continue;
+        };
+        let mut j = i + 1;
+        let mut expected = start_num + 1;
+        while j < lines.len() {
+            match parsed[j] {
+                Some((_, n)) if n == expected => {
+                    expected += 1;
+                    j += 1;
+                }
+                _ => break,
+            }
+        }
+        if j - i >= 3 {
+            for mask in strip_mask.iter_mut().take(j).skip(i) {
+                *mask = true;
+            }
+        }
+        i = j;
+    }
+    for (idx, line) in lines.iter_mut().enumerate() {
+        if strip_mask[idx] {
+            if let Some((cut, _)) = parsed[idx] {
+                *line = line[cut..].to_string();
+            }
+        }
+    }
+}
+
+/// Parse a table-of-contents line containing >= 3 leader dots/dashes and a
+/// trailing page number: `Chapter 1 ....... 12`.
+pub fn parse_toc_line(text: &str) -> Option<(String, String)> {
+    let chars: Vec<char> = text.trim().chars().collect();
+    let mut i = 0usize;
+    let mut best: Option<(usize, usize)> = None;
+    while i < chars.len() {
+        if matches!(chars[i], '.' | '·' | '-') {
+            let start = i;
+            let leader = chars[i];
+            while i < chars.len() && chars[i] == leader {
+                i += 1;
+            }
+            if i - start >= 3 {
+                best = Some((start, i));
+            }
+        } else {
+            i += 1;
+        }
+    }
+    let (start, end) = best?;
+    let title: String = chars[..start].iter().collect();
+    let title = title.trim().to_string();
+    if title.is_empty() {
+        return None;
+    }
+    let suffix: String = chars[end..].iter().collect();
+    let suffix = suffix.trim();
+    if suffix.is_empty() {
+        return None;
+    }
+    let label: String = suffix
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if label.is_empty() {
+        return None;
+    }
+    Some((title, label))
+}
+
+/// Whether a page is a TOC page: > 35% of non-empty lines have leader dots
+/// and a trailing page number.
+pub fn is_toc_page(lines: &[PhysicalLine]) -> bool {
+    let non_empty = lines.iter().filter(|l| !l.text.trim().is_empty()).count();
+    if non_empty == 0 {
+        return false;
+    }
+    let toc_lines = lines
+        .iter()
+        .filter(|l| parse_toc_line(&l.text).is_some())
+        .count();
+    (toc_lines as f32) / (non_empty as f32) > 0.35
+}
+
+/// Parse a list marker (bullet or numbering) and return `(ordered, content)`.
+pub fn parse_list_line(text: &str) -> Option<(bool, String)> {
+    let trimmed = text.trim_start();
+    let mut chars = trimmed.chars();
+    let first = chars.next()?;
+    if matches!(first, '•' | '●' | '▪' | '◆' | '➢' | '-' | '*') {
+        let rest: String = chars.collect();
+        if rest.chars().next().map(|c| c.is_whitespace()).unwrap_or(false) {
+            let content = rest.trim_start();
+            if !content.is_empty() {
+                return Some((false, content.to_string()));
+            }
+        }
+        return None;
+    }
+    if first.is_ascii_digit() {
+        let mut idx = first.len_utf8();
+        while let Some(c) = trimmed[idx..].chars().next() {
+            if c.is_ascii_digit() {
+                idx += c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if let Some(c) = trimmed[idx..].chars().next() {
+            if matches!(c, '.' | ')' | '、') {
+                idx += c.len_utf8();
+                let rest = &trimmed[idx..];
+                if rest.chars().next().map(|c| c.is_whitespace()).unwrap_or(false) {
+                    let content = rest.trim_start();
+                    if !content.is_empty() {
+                        return Some((true, content.to_string()));
+                    }
+                }
+            }
+        }
+        return None;
+    }
+    if first.is_ascii_alphabetic() {
+        let rest = &trimmed[first.len_utf8()..];
+        if let Some(c) = rest.chars().next() {
+            if matches!(c, '.' | ')') {
+                let after = &rest[c.len_utf8()..];
+                if after
+                    .chars()
+                    .next()
+                    .map(|ch| ch.is_whitespace())
+                    .unwrap_or(false)
+                {
+                    let content = after.trim_start();
+                    // Avoid mistaking initials/signatures ("M. A. V.") for
+                    // alphabetic list markers.
+                    let looks_like_initials = content
+                        .split_whitespace()
+                        .all(|tok| {
+                            let t = tok.trim_end_matches('.');
+                            t.len() == 1 && t.chars().all(|c| c.is_ascii_uppercase())
+                        })
+                        && !content.is_empty();
+                    if !content.is_empty() && !looks_like_initials {
+                        return Some((true, content.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 struct OpenParagraph {
     block_idx: usize,
     prev_line: PhysicalLine,
     page_idx: usize,
+    fill_sum: f32,
+    line_count: usize,
+    last_terminated: bool,
+}
+
+fn line_fill_ratio(line: &PhysicalLine) -> f32 {
+    let col_w = (line.column_right - line.column_left).max(line.bbox.width());
+    if col_w <= 1e-6 {
+        1.0
+    } else {
+        (line.bbox.width() / col_w).clamp(0.0, 1.0)
+    }
+}
+
+fn ends_with_terminal_punct(text: &str) -> bool {
+    ends_with_strong_terminator(text)
+        || text
+            .trim_end()
+            .chars()
+            .last()
+            .map(|c| matches!(c, ':' | '：' | ';' | '；' | ',' | '，' | '、'))
+            .unwrap_or(false)
+}
+
+fn close_open_block(blocks: &mut [MergedBlock], open: &mut Option<OpenParagraph>) {
+    if let Some(op) = open.take() {
+        let avg_fill = if op.line_count > 0 {
+            op.fill_sum / op.line_count as f32
+        } else {
+            1.0
+        };
+        let kind = if avg_fill < 0.72 || (op.line_count == 1 && !op.last_terminated) {
+            ParagraphKind::Plain
+        } else {
+            ParagraphKind::Prose
+        };
+        blocks[op.block_idx].kind = MergedKind::Paragraph(kind);
+    }
 }
 
 /// Geometric paragraph merger with cross-page state.
@@ -208,6 +504,34 @@ impl<'a> ParagraphMerger<'a> {
         // be joined.
         let mut open_heading: Option<(usize, usize, PhysicalLine)> = None; // (idx, line_count, prev)
         for page in pages {
+            // ---- Table of contents page ----------------------------------
+            if is_toc_page(&page.lines) {
+                close_open_block(&mut blocks, &mut open);
+                open_heading = None;
+                for line in &page.lines {
+                    let Some((title, page_label)) = parse_toc_line(&line.text) else {
+                        continue;
+                    };
+                    blocks.push(MergedBlock {
+                        kind: MergedKind::TocEntry {
+                            title,
+                            page_label,
+                            target_chapter: None,
+                        },
+                        text: line.text.trim().to_string(),
+                        page_idx: page.page_index,
+                        indent: false,
+                        font_size: line.font_size,
+                        is_bold: line.is_bold,
+                        is_monospace: line.is_monospace,
+                        column_id: line.column_id,
+                        column_left: line.column_left,
+                        column_right: line.column_right,
+                        top_y: line.bbox.y0,
+                    });
+                }
+                continue;
+            }
             let mut i = 0usize;
             while i < page.lines.len() {
                 let line = &page.lines[i];
@@ -215,9 +539,89 @@ impl<'a> ParagraphMerger<'a> {
                     i += 1;
                     continue;
                 }
+                // Footnote lines are extracted separately and must not interrupt
+                // or merge into body prose.
+                if line.is_footnote {
+                    i += 1;
+                    continue;
+                }
+                // ---- Margin notes (side columns) ------------------------------
+                if line.is_margin_note {
+                    blocks.push(MergedBlock {
+                        kind: MergedKind::MarginNote,
+                        text: line.text.trim().to_string(),
+                        page_idx: page.page_index,
+                        indent: false,
+                        font_size: line.font_size,
+                        is_bold: line.is_bold,
+                        is_monospace: line.is_monospace,
+                        column_id: line.column_id,
+                        column_left: line.column_left,
+                        column_right: line.column_right,
+                        top_y: line.bbox.y0,
+                    });
+                    i += 1;
+                    continue;
+                }
+                // ---- Lists (bullet / numbered with hanging indent) -----------
+                if let Some((ordered, first_content)) = parse_list_line(&line.text) {
+                    close_open_block(&mut blocks, &mut open);
+                    open_heading = None;
+                    let col = line.column_id;
+                    let bullet_x0 = line.bbox.x0;
+                    let hanging = if page.page_width_pt > 0.0 {
+                        0.5 * line.font_size / page.page_width_pt
+                    } else {
+                        0.01
+                    };
+                    let mut items = vec![first_content];
+                    let mut j = i + 1;
+                    while j < page.lines.len() {
+                        let l = &page.lines[j];
+                        if l.is_footnote
+                            || l.is_margin_note
+                            || l.text.trim().is_empty()
+                            || l.column_id != col
+                        {
+                            break;
+                        }
+                        if let Some((ord2, content)) = parse_list_line(&l.text) {
+                            if ord2 != ordered {
+                                break;
+                            }
+                            items.push(content);
+                            j += 1;
+                            continue;
+                        }
+                        if l.bbox.x0 > bullet_x0 + hanging {
+                            if let Some(last) = items.last_mut() {
+                                *last = join_paragraph_text(last, l.text.trim());
+                            }
+                            j += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    blocks.push(MergedBlock {
+                        kind: MergedKind::List { ordered, items },
+                        text: line.text.trim().to_string(),
+                        page_idx: page.page_index,
+                        indent: false,
+                        font_size: line.font_size,
+                        is_bold: line.is_bold,
+                        is_monospace: line.is_monospace,
+                        column_id: line.column_id,
+                        column_left: line.column_left,
+                        column_right: line.column_right,
+                        top_y: line.bbox.y0,
+                    });
+                    i = j;
+                    continue;
+                }
+
                 // ---- Headings -------------------------------------------------
                 if let Some(level) = self.profiler.heading_level(line) {
-                    open = None;
+                    close_open_block(&mut blocks, &mut open);
                     let can_extend_heading = open_heading
                         .as_ref()
                         .map(|(idx, count, prev)| {
@@ -258,7 +662,7 @@ impl<'a> ParagraphMerger<'a> {
 
                 // ---- Code blocks ---------------------------------------------
                 if is_code_line(line) {
-                    open = None;
+                    close_open_block(&mut blocks, &mut open);
                     let col = line.column_id;
                     let mut code_lines: Vec<String> = Vec::new();
                     // Consume the whole consecutive code run in this column.
@@ -274,6 +678,7 @@ impl<'a> ParagraphMerger<'a> {
                         code_lines.push(code_line_with_indent(l, page.page_width_pt));
                         j += 1;
                     }
+                    strip_code_line_numbers(&mut code_lines);
                     blocks.push(MergedBlock {
                         kind: MergedKind::Code,
                         text: code_lines.join("\n"),
@@ -316,6 +721,9 @@ impl<'a> ParagraphMerger<'a> {
                             block.text =
                                 join_paragraph_text(&block.text, line.text.as_str());
                             op.prev_line = line.clone();
+                            op.fill_sum += line_fill_ratio(line);
+                            op.line_count += 1;
+                            op.last_terminated = ends_with_terminal_punct(&line.text);
                             merged_into_open = true;
                         }
                     } else if cross_page {
@@ -327,6 +735,9 @@ impl<'a> ParagraphMerger<'a> {
                                 join_paragraph_text(&block.text, line.text.as_str());
                             op.prev_line = line.clone();
                             op.page_idx = page.page_index;
+                            op.fill_sum += line_fill_ratio(line);
+                            op.line_count += 1;
+                            op.last_terminated = ends_with_terminal_punct(&line.text);
                             merged_into_open = true;
                         }
                     }
@@ -334,7 +745,7 @@ impl<'a> ParagraphMerger<'a> {
 
                 if !merged_into_open {
                     blocks.push(MergedBlock {
-                        kind: MergedKind::Paragraph,
+                        kind: MergedKind::Paragraph(ParagraphKind::Prose),
                         text: line.text.trim().to_string(),
                         page_idx: page.page_index,
                         indent: first_line_indent,
@@ -350,13 +761,53 @@ impl<'a> ParagraphMerger<'a> {
                         block_idx: blocks.len() - 1,
                         prev_line: line.clone(),
                         page_idx: page.page_index,
+                        fill_sum: line_fill_ratio(line),
+                        line_count: 1,
+                        last_terminated: ends_with_terminal_punct(&line.text),
                     });
                 }
                 i += 1;
             }
         }
+        close_open_block(&mut blocks, &mut open);
+        place_margin_notes(&mut blocks);
         blocks
     }
+}
+
+/// Attach margin-note blocks after the main-column paragraph nearest by y0.
+fn place_margin_notes(blocks: &mut Vec<MergedBlock>) {
+    if !blocks.iter().any(|b| b.kind == MergedKind::MarginNote) {
+        return;
+    }
+    let mut main: Vec<MergedBlock> = Vec::with_capacity(blocks.len());
+    let mut notes: Vec<MergedBlock> = Vec::new();
+    for b in blocks.drain(..) {
+        if b.kind == MergedKind::MarginNote {
+            notes.push(b);
+        } else {
+            main.push(b);
+        }
+    }
+    for note in notes {
+        // Find last main block on this page starting at or above note.y.
+        let mut insert_after: Option<usize> = None;
+        for (i, b) in main.iter().enumerate() {
+            if b.page_idx == note.page_idx && b.top_y <= note.top_y + 1e-4 {
+                insert_after = Some(i);
+            }
+        }
+        let pos = match insert_after {
+            Some(i) => i + 1,
+            None => main
+                .iter()
+                .position(|b| b.page_idx == note.page_idx)
+                .or_else(|| main.iter().position(|b| b.page_idx > note.page_idx))
+                .unwrap_or(main.len()),
+        };
+        main.insert(pos, note);
+    }
+    *blocks = main;
 }
 
 /// Convenience wrapper around [`ParagraphMerger`].
@@ -400,6 +851,9 @@ mod tests {
             column_id,
             column_left,
             column_right: 0.92,
+            has_wide_gap: false,
+            is_footnote: false,
+            is_margin_note: false,
         }
     }
 
@@ -664,5 +1118,181 @@ mod tests {
         assert_eq!(blocks[0].kind, MergedKind::Code);
         let expected = "fn main() {\n    let x = 1;\n    if x > 0 {\n        println!(\"{}\", x);\n    }\n}";
         assert_eq!(blocks[0].text, expected);
+    }
+
+    #[test]
+    fn toc_page_lines_become_toc_entries_without_prose_merge() {
+        let f = profiler();
+        let h = 12.0 / PAGE_H;
+        let lines = vec![
+            line("Preface .................. 3", 0.1, 0.15, 0.9, 12.0, 0, 0.1),
+            line("Chapter 1 ............... 12", 0.1, 0.15 + h * 1.5, 0.9, 12.0, 0, 0.1),
+            line("Chapter 2 ............... 34", 0.1, 0.15 + h * 3.0, 0.9, 12.0, 0, 0.1),
+        ];
+        let input = PageLayoutInput {
+            page_index: 0,
+            page_width_pt: PAGE_W,
+            page_height_pt: PAGE_H,
+            lines,
+        };
+        let blocks = merge_paragraphs(&[input], &f);
+        assert_eq!(blocks.len(), 3, "{blocks:?}");
+        match &blocks[0].kind {
+            MergedKind::TocEntry { title, page_label, .. } => {
+                assert_eq!(title, "Preface");
+                assert_eq!(page_label, "3");
+            }
+            other => panic!("expected TocEntry, got {other:?}"),
+        }
+        assert_eq!(parse_toc_line("no leaders 12"), None);
+    }
+
+    #[test]
+    fn bullet_and_numbered_lists_merge_hanging_indent_continuations() {
+        let f = profiler();
+        let h = 12.0 / PAGE_H;
+        let lines = vec![
+            line("First item that wraps", 0.1, 0.20, 0.88, 12.0, 0, 0.1),
+            line("onto the next line with hanging indent", 0.12, 0.20 + h * 1.2, 0.88, 12.0, 0, 0.1),
+            line("Second item", 0.1, 0.20 + h * 2.4, 0.6, 12.0, 0, 0.1),
+        ];
+        // Prefix bullet glyphs without breaking measured x geometry.
+        let mut lines = lines;
+        lines[0].text = format!("• {}", lines[0].text);
+        lines[1].text = lines[1].text.clone();
+        lines[2].text = format!("• {}", lines[2].text);
+        let input = PageLayoutInput {
+            page_index: 0,
+            page_width_pt: PAGE_W,
+            page_height_pt: PAGE_H,
+            lines,
+        };
+        let blocks = merge_paragraphs(&[input], &f);
+        assert_eq!(blocks.len(), 1, "{blocks:?}");
+        match &blocks[0].kind {
+            MergedKind::List { ordered, items } => {
+                assert!(!ordered);
+                assert_eq!(items.len(), 2, "{items:?}");
+                assert!(items[0].contains("hanging indent"), "{items:?}");
+            }
+            other => panic!("expected List, got {other:?}"),
+        }
+        assert_eq!(
+            parse_list_line("1. ordered item"),
+            Some((true, "ordered item".to_string()))
+        );
+    }
+
+    #[test]
+    fn short_lines_classified_plain_and_full_prose_as_prose() {
+        let f = profiler();
+        let h = 12.0 / PAGE_H;
+        // Roster / copyright style: narrow lines, low fill rate, no terminal punct.
+        let roster = vec![
+            line("John Smith", 0.10, 0.20, 0.32, 12.0, 0, 0.10),
+            line("Jane Doe", 0.10, 0.20 + h * 1.2, 0.30, 12.0, 0, 0.10),
+        ];
+        let input = PageLayoutInput {
+            page_index: 0,
+            page_width_pt: PAGE_W,
+            page_height_pt: PAGE_H,
+            lines: roster,
+        };
+        let blocks = merge_paragraphs(&[input], &f);
+        assert_eq!(blocks.len(), 1, "{blocks:?}");
+        assert_eq!(blocks[0].kind, MergedKind::Paragraph(ParagraphKind::Plain));
+
+        // Full-width justified prose ending in punctuation.
+        let prose = vec![
+            line(
+                "This is a long justified prose line that fills the column width",
+                0.1,
+                0.20,
+                0.88,
+                12.0,
+                0,
+                0.1,
+            ),
+            line(
+                "and continues to the right margin with a proper ending.",
+                0.1,
+                0.20 + h * 1.2,
+                0.88,
+                12.0,
+                0,
+                0.1,
+            ),
+        ];
+        let input = PageLayoutInput {
+            page_index: 0,
+            page_width_pt: PAGE_W,
+            page_height_pt: PAGE_H,
+            lines: prose,
+        };
+        let blocks = merge_paragraphs(&[input], &f);
+        assert_eq!(blocks.len(), 1, "{blocks:?}");
+        assert_eq!(blocks[0].kind, MergedKind::Paragraph(ParagraphKind::Prose));
+    }
+
+    #[test]
+    fn dictionary_rejoins_hyphenless_narrow_column_splits() {
+        let cases = [
+            ("Sacr", "amento"),
+            ("algo", "rithm"),
+            ("univer", "sity"),
+            ("publi", "cation"),
+            ("acknow", "ledgments"),
+            ("represen", "tation"),
+            ("transfor", "mation"),
+            ("bibli", "ography"),
+        ];
+        let mut ok = 0usize;
+        let mut failures = Vec::new();
+        for (w1, w2) in cases {
+            let joined = join_paragraph_text(w1, w2);
+            if joined == format!("{w1}{w2}") {
+                ok += 1;
+            } else {
+                failures.push((w1, w2, joined));
+            }
+        }
+        let accuracy = ok as f32 / cases.len() as f32;
+        assert!(accuracy >= 0.90, "accuracy={accuracy}, failures={failures:?}");
+        // Ordinary word boundaries must keep their space.
+        assert_eq!(join_paragraph_text("city of", "Sacramento"), "city of Sacramento");
+        assert_eq!(
+            join_paragraph_text("This is a long", "sentence."),
+            "This is a long sentence."
+        );
+        // Soft hyphen line breaks join directly and are removed.
+        assert_eq!(
+            join_paragraph_text("Sacr\u{00AD}", "amento"),
+            "Sacramento"
+        );
+        assert_eq!(join_paragraph_text("inter\u{00AD}", "national"), "international");
+    }
+
+    #[test]
+    fn incrementing_code_line_numbers_are_stripped() {
+        let mut lines: Vec<String> = vec![
+            "1 fn main() {".into(),
+            "2     let x = 1;".into(),
+            "3     println!(\"{}\", x);".into(),
+            "4 }".into(),
+        ];
+        strip_code_line_numbers(&mut lines);
+        assert_eq!(
+            lines,
+            vec![
+                "fn main() {".to_string(),
+                "    let x = 1;".to_string(),
+                "    println!(\"{}\", x);".to_string(),
+                "}".to_string(),
+            ]
+        );
+        // Non-incrementing numbering is kept intact.
+        let mut other = vec!["1 alpha".to_string(), "3 beta".to_string(), "7 gamma".to_string()];
+        strip_code_line_numbers(&mut other);
+        assert_eq!(other[0], "1 alpha");
     }
 }

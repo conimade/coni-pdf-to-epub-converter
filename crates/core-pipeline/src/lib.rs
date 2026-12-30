@@ -4,6 +4,7 @@
 //! driven from CLI tools or benchmarks.
 
 pub mod classifier;
+pub mod debug_pages;
 pub mod epub_writer;
 pub mod error;
 pub mod image_encode;
